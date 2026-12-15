@@ -1,0 +1,294 @@
+================================================================================
+Walk / Hike HRM (Garmin Forerunner 965) — Daily Engineering & Design Changelog
+Date: 2026-12-15
+Target: Garmin Forerunner 965 (`fr965`, 454x454 AMOLED, Connect IQ SDK 9.2.0)
+================================================================================
+
+SUMMARY
+-------
+Designed, implemented, compiled, unit-tested, and simulator-verified a standalone
+Garmin Forerunner 965 Walk & Hike workout application (`C:\Garmin_HRM_Walk_Hike`,
+`type="watch-app"`) focused on packet-verified external Garmin HRM 600 connection
+visibility, one-tap in-activity reconnection (cycling both direct BLE/ANT+ radios
+and Garmin's native OS `Sensor` channel without leaving the workout), personal
+5-zone HR tracking with cumulative zone minutes AND distance, full-activity
+(`0:00..now`) auto-compressing HR and elevation time series, pause-aware activity
+steps alongside GPS distance, and hiking/mountaineering trail & sunset telemetry.
+
+
+1. CARRY-OVER AUDIT FROM `SkyRingGarmin` (BUGS PREVENTED UPFRONT)
+-----------------------------------------------------------------
+- Audited `C:\SkyRingGarmin\changelog\changelog_2026-11-29.log`,
+  `docs/ARCHITECTURE.md`, `docs/FINDINGS_AND_LIMITATIONS.md`, and `source/*.mc`
+  prior to writing code so zero prior regressions recurred:
+  1. BMFont Alpha/Luminance Halo Prevention (`tools/gen_icons.py`):
+     - Avoided `RGBA = (255,255,255,A)` + `LANCZOS` resampling, which caused
+       Garmin's `monkeyc` BMFont compiler to quantize `1/255` sinc ripples into
+       solid 100%-bright concentric halos on physical FR965 hardware.
+     - Generated `resources/fonts/icons24.{fnt,png}` (`26x26` custom chest-strap
+       pod, wrist-watch fallback, reconnect arrow, heart, steps, distance,
+       mountain, ascent/descent arrows, compass, GPS crosshair, and horizon
+       glyphs) using `16x` integer box filtering (`.reduce(16)`) in Connect IQ's
+       native 8-bit grayscale white-on-black `mode="L"` (`alphaChnl=1 redChnl=0
+       greenChnl=0 blueChnl=0`).
+     - Verified directly inside the compiled `.mbc` binary cache via zlib stream
+       inspection (`tools/check_walk_hike.js`) that all icon glyphs encode smooth
+       4-level (`[0, 1, 2, 3]`) hardware antialiasing.
+  2. Physical FR965 `getVectorFont` `0.815x` Scale Calibration (`WalkHikeView.mc`):
+     - Applied SkyRing's hardware-verified FR965 `RobotoCondensedRegular` size
+       table (`88, 60, 48, 40, 32, 26, 22, 19`) with built-in font fallbacks.
+  3. String Identity Trap Prevention (`String.equals()`):
+     - Enforced `.equals()` / `.find()` across all 10 Monkey C modules and added
+       an automated AST/regex gate in `tools/check_walk_hike.js` rejecting any
+       `== "..."` or `!= "..."` comparison.
+  4. Watchdog, Memory, & IPC Discipline:
+     - Consolidated `Activity.getActivityInfo()` per frame (`activityInfo()`),
+       cached USNO solar calculations per civil minute (`mSolarMinuteKey`),
+       wrote `lastLoc` to `Application.Storage` only on `> 0.08°` movement, and
+       bounded both full-activity charts to fixed `180`-slot flat arrays
+       (`FullSeriesBuffer`).
+
+
+2. DUAL-RADIO EXTERNAL HRM ENGINE & ONE-TAP RECONNECT (`source/HrmManager.mc`)
+------------------------------------------------------------------------------
+- Addressed Garmin's opaque system HR stream (`Activity.Info.currentHeartRate`
+  merges wrist optical HR and external straps without exposing active source, and
+  FR965 Dynamic Source Switching leaves wrist green LEDs on even while a strap is
+  connected):
+  - Primary Direct Verification Channel — BLE Heart Rate Service (`0x180D`):
+    - Registers GATT Heart Rate Measurement characteristic (`0x2A37` + CCCD
+      `0x2902` `[0x01, 0x00]b`).
+    - When the Garmin HRM 600 operates in Open Mode (3 green LED flashes), the
+      FR965 pairs natively via ANT+ (preserving full native Firstbeat EPOC,
+      Exercise Load, Training Effect, HRV, calories, and Recovery Time in the
+      recorded `.FIT` session) while `HrmManager` simultaneously verifies live
+      packet arrival on BLE `0x180D`.
+    - Decodes both 8-bit and 16-bit Bluetooth SIG HR measurement formats plus
+      skin-contact status bits (`parseBleSkinContact`, surfacing a `WET PADS`
+      hint if the strap reports off-skin).
+    - Persists the matched HRM BLE device name (`hrmBleName`) for fast lock priority.
+  - Secondary Fallback Channel — ANT+ Device Type `120` (`HrmAntReceiver`):
+    - Automatically opens an RX-only `Ant.GenericChannel` (`Ant.NETWORK_PLUS`,
+      Device Type `120`, RF `57`, Period `8070`) if BLE `0x180D` has not locked
+      within 6s or during manual reconnect sweeps; closes immediately once BLE
+      locks to avoid redundant radio draw.
+  - Packet Watchdog & Drop Alerts:
+    - Transitions from `STATE_CONNECTED` to `STATE_DROPPED` if no external packet
+      arrives within `4,500 ms`, firing a double vibration + ordinary single alert
+      beep (`Attention.TONE_LOUD_BEEP`, replacing Garmin's multi-note DTMF
+      `TONE_ERROR`/`TONE_SUCCESS` auto-dialer sequences and honoring
+      `DeviceSettings.tonesOn` / `vibrateOn`) and raising a persistent crimson
+      `NO HRM · RECONNECT` top capsule across all pages while switching the Page 1
+      source badge from emerald `[C] STRAP` to amber `[W] WRIST`.
+  - One-Tap In-Activity `reconnectNow()` (Touch Top Capsule `y <= 96` or MENU):
+    - Cycles Garmin's native OS external HR stack (`Sensor.disableSensorType(
+      SENSOR_HEARTRATE)` on tick 0 -> `Sensor.enableSensorType(SENSOR_HEARTRATE)`
+      on tick +1s), unpairs stale BLE handles, restarts a 15-second active BLE
+      scan + ANT+ search with an on-screen countdown (`RECONNECT 15s`), and
+      confirms lock recovery with a double-vibe + single `TONE_KEY` beep.
+
+
+3. FULL-ACTIVITY TIME SERIES, ZONES (MIN + DIST), STEPS, & TRAIL TELEMETRY
+--------------------------------------------------------------------------
+- Exact Pairwise-Decimating Full-Activity Series (`source/FullSeriesBuffer.mc`):
+  - Fixed 180-slot buffer covering `0:00` to `now` (never a sliding window).
+  - Unit testing in the live FR965 simulator caught a first-fold seam bug where
+    second `181` committed as a 1-second bucket before doubling `mStepSec = 2`;
+    fixed by folding at the entry of `pushSecond()` when `mCount == 180`,
+    guaranteeing uniform bucket duration across multi-hour hikes (`256s` buckets
+    at 8 hours).
+  - Uses `MISSING = -999999` rather than `0` so sea-level (`0 m`) and negative
+    elevations remain valid measurements while dropouts remain unjoined gaps.
+- Personal 5-Zone Time AND Distance (`source/ZoneTracker.mc`):
+  - Loads personal FR965 HR zone thresholds from `UserProfile.getHeartRateZones(
+    HR_ZONE_SPORT_GENERIC)` with monotonicity validation.
+  - Accumulates both active duration (`MM:SS` / `XhYYm`) and active GPS distance
+    (`mi`/`km`) per zone (`Z1..Z5`).
+- Pause-Aware Activity Steps & Smoothed Climb (`source/StepSegmentTracker.mc`):
+  - Deltas `ActivityMonitor.getInfo().steps` strictly while `PHASE_ACTIVE`,
+    excluding rest-stop steps while paused and handling midnight daily-step
+    resets cleanly.
+  - Computes 15-second / `>= 12 m` rolling trail Grade (`%`) and Vertical Speed
+    (`ft/h` or `m/h`).
+- Native Walk vs. Hike `.FIT` Recording & Developer Fields (`WorkoutSession.mc`):
+  - Records `Activity.SPORT_WALKING` (`WALK`) or `Activity.SPORT_HIKING` (`HIKE`)
+    via `ActivityRecording.createSession` so Garmin Connect categorizes badges,
+    MET calories, Firstbeat Exercise Load/EPOC/Recovery Time, and Hike VO2 Max
+    protection natively, plus writes `Activity Steps` (`MESG_TYPE_SESSION`) and
+    `HRM Strap HR` (`MESG_TYPE_RECORD`) via `FitContributor`.
+
+
+4. SIMULATOR VISUAL AUDIT & BLIND VISUAL CRITIC ITERATION (V1 -> V2)
+--------------------------------------------------------------------
+- Live FR965 Simulator V1 Inspection:
+  - Caught upper-corner bezel clipping on the wide (`296 px`) Lobby top card at
+    `y = 34`; resized to `y = 44, w = 256, r = 24` (`212.3 px` outer corner arc
+    radius inside `R = 227`) and resized Pages 1-3 persistent top capsule to
+    `y = 32, w = 224, r = 20` (`11 px` clear margin inside bezel).
+- Blind Visual Critic Review (V1 -> V2 Fixes Applied in `WalkHikeView.mc`):
+  1. Lobby HR Hierarchy: Promoted live locked Strap BPM inside the top green gate
+     card to `fN48` (`74 BPM`) and eliminated the simultaneous contradictory
+     `OHR ###` readout whenever the external strap is locked (showing plain
+     `WRIST ###` only when no strap is connected).
+  2. Page 2 Uniform Zone Bars, Live Chart Endpoint, & Midpoint Peak Coloring:
+     Replaced stair-stepped per-row circular insets on `Z5..Z1` with a single
+     uniform column geometry (`x = 76..378`, uniform `142 px` track width across
+     all 5 zones, `210.8 px` outer corner radius at `Z1`), split every HR chart
+     line segment at `(midX, midY)` (`prevCol` -> midpoint -> `col`, matching
+     `SkyRingView` so peak apices wear their true Z4/Z5 color symmetrically on
+     both slopes), connected the live `NOW` BPM directly to the chart's right
+     endpoint dot, synced the top Y-axis bound with `MAX`, and widened vertical
+     breathing room around `NOW · AVG · MAX`.
+  3. Lobby, Page 1, & Page 3 Symmetry Polish: Tightened the Lobby green card's
+     inline `[C + HRM 600 LOCKED]` header above an `fN60` live BPM readout,
+     centered explicit `HRM OFF · TAP RETRY` inside the disconnected crimson
+     capsule, equalized left/right horizontal spacing around the Page 1 hero BPM
+     (`18 px` clearance on both sides), formatted `PACE / MI` symmetrically,
+     paired Page 3 `↑`/`↓` arrows directly alongside the `ASCENT`/`DESCENT`
+     numerals, and added matching right inner padding + live endpoint dot to the
+     Elevation profile chart.
+
+
+5. BUILD & TEST VERIFICATION
+----------------------------
+- Connect IQ SDK 9.2.0 (`fr965`) Release Build (`-r -O 2p -w`):
+  `BUILD SUCCESSFUL` (`51,550` bytes `.prg`, `0` warnings, `50.1 / 763.6 kB`
+  live FR965 simulator RAM usage).
+- FR965 Simulator Native Unit Tests (`monkeydo WalkHikeHRM-tests.prg fr965 /t`):
+  `PASSED (passed=11, failed=0, errors=0)`.
+- Host Audit (`node tools/check_walk_hike.js`):
+  `PASS` (String `.equals()` check, `.mbc` 4-level grayscale AA check, and
+  8-hour `28,800s` `FullSeriesBuffer` decimation invariant).
+
+
+6. PHYSICAL FR965 + HRM 600 HARDWARE TEST #1 — BLE GATT FLAP FIX
+----------------------------------------------------------------
+- Observed On-Watch Symptom (4:17 PM EST):
+  - After unpairing and re-pairing the HRM 600 on the physical Forerunner 965 in
+    Open Mode, the watch's native OS connected to the HRM 600 over Open BLE.
+  - Because `HrmManager` immediately opened a second BLE GATT `pairDevice()`
+    connection from the same watch Bluetooth MAC address to the same HRM 600
+    (and dropped the `Device` local reference while firing `alertDropped()`
+    synchronously inside `handleBleConnectionState(DISCONNECTED)` with zero
+    cooldown), the FR965 BLE stack kicked the duplicate Connect IQ GATT handle
+    every ~0.5-1.0s, causing a continuous connect/disconnect buzz-beep loop.
+- Root-Cause Fix (`source/HrmManager.mc`, `tests/HrmPacketTests.mc`):
+  1. ANT+-First Radio Priority (`ANT_HEADSTART_MS = 3000`): Starts zero-conflict
+     `HrmAntReceiver` (`Ant.GenericChannel` Device Type `120`) and managed
+     `AntPlus.RunningDynamics` at `t = 0s` and shuts BLE down completely whenever
+     ANT+ locks, avoiding BLE GATT contention altogether when the watch is paired
+     natively over Open BLE.
+  2. BLE GATT Anti-Flap Circuit Breaker (`mBlePassiveOnly`): Holds `mBleDevice`
+     strongly across pairing; if a BLE GATT link is kicked within `< 10s` because
+     Garmin's native OS already owns the watch's BLE ACL link, trips
+     `mBlePassiveOnly = true`, unpairs all Connect IQ BLE handles, and switches
+     seamlessly to passive BLE advertisement tracking (`onScanResults` verifying
+     live HRM 600 `0x180D` broadcasts without calling `pairDevice()`).
+  3. Watchdog Hysteresis & 30-Second Alert Cooldown: Removed synchronous drop
+     transitions from `handleBleConnectionState(DISCONNECTED)` (only the `6.5s`
+     packet watchdog transitions to `STATE_DROPPED`), required `>= 800 ms`
+     multi-packet stability to recover from a workout drop, silenced initial
+     Lobby lock beeps, and enforced a hard `30,000 ms` cooldown between alerts.
+
+
+
+7. PHYSICAL FR965 + HRM 600 HARDWARE TEST #2 — BLE DUPLICATE FILTER & TOUCH ROUTING
+-----------------------------------------------------------------------------------
+- Observed On-Watch Symptoms (4:32-4:35 PM EST):
+  1. Recurring HRM Drops (Without Buzz Spam): With the watch natively paired to
+     the HRM 600 over Open BLE (and System 8 intercepting raw `Ant.GenericChannel`
+     Device Type `120` while `Sensor.SENSOR_HEARTRATE` is active), `HrmManager`
+     switched to `mBlePassiveOnly = true` (verifying live HRM 600 BLE beacons
+     via `onScanResults` without calling `pairDevice()`). However, leaving
+     `BluetoothLowEnergy.setScanState(SCAN_STATE_SCANNING)` wedged on continuously
+     caused Garmin's BLE controller HCI duplicate-advertisement filter to
+     suppress unchanging beacons from the already-connected HRM 600 for 8-18s at
+     a time, causing the `6.5s` active-stream watchdog (`PACKET_TIMEOUT_MS`) to
+     repeatedly false-drop and re-lock.
+  2. Lobby Touch Bug (Tapping `WALK` or `HIKE` Immediately Started Activity):
+     Verified in `%APPDATA%\Garmin\ConnectIQ\Devices\fr965\simulator.json`
+     (`"gesture": "tap", "id": "onSelect"`) and `BehaviorDelegate` SDK docs that
+     FR965 dispatches ANY touchscreen tap (`CLICK_TYPE_TAP`) to
+     `BehaviorDelegate.onSelect()` FIRST, and skips `InputDelegate.onTap(clickEvent)`
+     whenever `onSelect()` returns `true`.
+- First-Principles Fixes (`source/HrmManager.mc`, `source/WalkHikeDelegate.mc`,
+  `source/WorkoutSession.mc`, `tests/HrmPacketTests.mc`):
+  1. Duty-Cycled Duplicate-Clearing BLE Scan Pulses & 3-Tier Transport Timeouts:
+     - Increased initial ANT+ `120` head-start to `5,000 ms` (`ANT_HEADSTART_MS`),
+       added automatic wildcard (`0`) fallback if a saved ANT+ ID times out, and
+       kept background ANT+ `120` open during passive BLE tracking so it can
+       upgrade seamlessly to 4.06 Hz ANT+ whenever available.
+     - Required 2 quick kicks (with `< 3` GATT HR notifications) before tripping
+       `mBlePassiveOnly` so a single RF collision does not disable active 1-Hz
+       BLE GATT when the watch is paired natively over ANT+.
+     - Rebuilt Tier 3 (`mBlePassiveOnly`) around duty-cycled fresh scan pulses:
+       `handleBleScanResults` immediately calls `stopBleScan()` (`SCAN_STATE_OFF`)
+       upon catching an HRM 600 beacon (cutting BLE scan radio duty cycle ~75%
+       and flushing the controller's duplicate-advertisement cache), and
+       `drivePassiveBleScanner()` re-pulses `SCAN_STATE_SCANNING` after a `3.0s`
+       connected rest gap (`1.0s` while searching/recovering), paired with a
+       multi-pulse `22,000 ms` (`PASSIVE_BLE_TIMEOUT_MS`) watchdog (`6,500 ms`
+       retained for active 4-Hz ANT+ and 1-Hz connected BLE GATT streams).
+  2. Clean Physical Button vs. Coordinate Touchscreen Separation:
+     - `WalkHikeDelegate.onSelect()` now returns `false` unconditionally so
+       physical START/STOP presses (`KEY_ENTER` / `KEY_START`) route exclusively
+       to `onKey(keyEvent)` while touchscreen taps route exclusively to
+       coordinate-checked `onTap(clickEvent)`.
+     - Tapping `WALK` or `HIKE` in the Lobby now switches modes cleanly with a
+       subtle 35ms haptic tick (`feedbackTick()`) and stays strictly in the Lobby
+       until the user taps the bottom `START` button or presses the physical
+       top-right START key. Also separated physical `KEY_ESC`/`KEY_LAP` from
+       `SWIPE_RIGHT` during active workouts so accidental screen swipes cannot
+       trigger false laps.
+  3. Re-verified Release Build (`52,748` bytes, `0` warnings under `-r -O 2p -w`
+     at both `source\Garmin_HRM_Walk_Hike.prg` and `bin\Garmin_HRM_Walk_Hike.prg`),
+     `node tools/check_walk_hike.js` (`PASS`), and FR965 simulator unit tests
+     (`13/13 PASSED`).
+
+
+8. PHYSICAL FR965 HARDWARE TEST #3 — THE SMOKING GUN: `System.getTimer()` >24.85-DAY NEGATIVE UPTIME BUG
+--------------------------------------------------------------------------------------------------------
+- Observed On-Watch Symptom (4:58 PM EST):
+  - Lobby mode switching was fixed, and on the Pre-Start Lobby the app WAS
+    receiving live HRM 600 heart rate — yet it thrashed connect/drop once every
+    second on the Lobby screen, refused to ever reconnect once an activity
+    started, and tapping Reconnect froze permanently on yellow `"RECONNECT 0s"`.
+- Exact Mathematical Root Cause:
+  - `System.getTimer()` on Garmin Connect IQ returns a **signed 32-bit `Number`**
+    in milliseconds. After `2^31 - 1 ms = 24.85 days` of continuous watch uptime
+    without a reboot (routine on a Forerunner 965), `System.getTimer()` wraps
+    into **negative values (`-2,147,483,648 .. -1`)** for the next 24.85 days!
+  - Every single symptom resulted deterministically from using `-1` / `< 0` /
+    `>= 0` sentinels on `System.getTimer()` timestamps:
+    1. `Fmt.monotonicDeltaMs(nowMs, prevMs)` had `if (prevMs < 0) return 0;`,
+       returning `0` for all elapsed intervals whenever `System.getTimer() < 0`.
+    2. In the Lobby (`mIsWorkoutActive == false`), incoming HRM 600 packets set
+       `mLastPacketMs = nowMs` (`< 0`) and turned the card green with live BPM —
+       and every 1.0s `onSecondTickWithHr` evaluated `if (mLastPacketMs < 0 ...)`
+       as `true`, forcing `STATE_DROPPED` once per second ("reconnect thrash
+       while still getting HRM 600 HR on the start screen").
+    3. Once an activity started (`mIsWorkoutActive == true`), `onExternalHrPacket`
+       checked `if (mCandidatePackets == 0 || mCandidateFirstMs < 0)`, setting
+       `mCandidateFirstMs = nowMs` (`< 0`) and returning early on **100% of
+       incoming packets forever**.
+    4. Tapping Reconnect set `mReconnectUntilMs = nowMs + 15000` (`< 0`), causing
+       `reconnectSecondsLeft()` (`if (mReconnectUntilMs < 0) return 0;`) to show
+       `"RECONNECT 0s"` immediately while `onSecondTickWithHr` (`mReconnectUntilMs
+       >= 0`) could never expire `STATE_RECONNECTING`.
+- First-Principles Refactor (`Fmt.mc`, `HrmManager.mc`, `WorkoutSession.mc`,
+  `WalkHikeView.mc`, `WalkHikeDelegate.mc`, `tools/check_walk_hike.js`, `tests/*`):
+  1. Implemented 64-bit two's-complement masked `Fmt.elapsedMs(nowMs, startMs)`
+     (`(nowMs.toLong() - startMs.toLong()) & 0xFFFFFFFFL`) and `Fmt.pulseSecondOn`,
+     accurate across positive uptimes, negative uptimes (`> 24.85d`), and both
+     `INT32_MAX -> INT32_MIN` and `-1 -> 0` wraparound boundaries.
+  2. Converted **every** timestamp across `HrmManager.mc` and `WorkoutSession.mc`
+     to nullable `Number? = null` (zero `-1` sentinels or `< 0` / `>= 0` checks),
+     and added a permanent static regex gate in `tools/check_walk_hike.js`
+     banning negative sentinels or sign comparisons on any `m*Ms` timestamp.
+  3. Protected healthy green `STATE_CONNECTED` banners from accidental sleeve taps
+     during active hikes (one-tap banner reconnects when searching/dropped;
+     `MENU -> Reconnect HRM Now` forces a hard cycle anytime).
+  4. Added FR965 simulator unit tests exercising negative `System.getTimer()`
+     (`-800,000,000`, ~34 days uptime) and `INT32_MAX -> INT32_MIN` wraparound
+     across Lobby lock, active ticks, drop, `15s -> 0s` reconnect countdown, and
+     packet lock recovery (`14/14 PASSED`).

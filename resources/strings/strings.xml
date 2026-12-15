@@ -1,0 +1,16 @@
+<strings>
+    <string id="AppName">Walk / Hike HRM</string>
+    <string id="MenuResume">Resume</string>
+    <string id="MenuReconnect">Reconnect HRM Now</string>
+    <string id="MenuLap">Mark Lap</string>
+    <string id="MenuSave">Save Activity</string>
+    <string id="MenuDiscard">Discard Activity</string>
+    <string id="MenuSwitchWalk">Mode: Walk</string>
+    <string id="MenuSwitchHike">Mode: Hike</string>
+    <string id="MenuClearStrap">Forget Saved Strap</string>
+    <string id="ConfirmDiscard">Discard this activity?</string>
+    <string id="FitStepsLabel">Activity Steps</string>
+    <string id="FitStepsUnits">steps</string>
+    <string id="FitStrapHrLabel">HRM Strap HR</string>
+    <string id="FitStrapHrUnits">bpm</string>
+</strings>

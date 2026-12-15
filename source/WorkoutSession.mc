@@ -1,0 +1,670 @@
+import Toybox.Activity;
+import Toybox.ActivityMonitor;
+import Toybox.ActivityRecording;
+import Toybox.Application;
+import Toybox.Attention;
+import Toybox.FitContributor;
+import Toybox.Lang;
+import Toybox.Position;
+import Toybox.Sensor;
+import Toybox.System;
+import Toybox.Time;
+import Toybox.Timer;
+import Toybox.WatchUi;
+import Toybox.Weather;
+
+// Coordinates Walk vs. Hike ActivityRecording sessions, 1-Hz sampling, HRM status,
+// personal HR zones, full-activity HR & elevation time series, activity steps,
+// GPS lock, solar/sunset telemetry, and FitContributor developer fields.
+class WorkoutSession {
+    public static const MODE_WALK = 0;
+    public static const MODE_HIKE = 1;
+
+    public static const PHASE_LOBBY = 0;
+    public static const PHASE_ACTIVE = 1;
+    public static const PHASE_PAUSED = 2;
+    public static const PHASE_SAVED = 3;
+
+    public static const PAGE_HR_TREND = 0;       // Page 1: Giant HR/Zone + Full HR Trend
+    public static const PAGE_PROGRESS = 1;       // Page 2: Giant Distance + Timer & Steps
+    public static const PAGE_ZONES = 2;          // Page 3: Cumulative Zone Minutes (Z5..Z1)
+    public static const PAGE_ALTITUDE = 3;       // Page 4: Elevation Trend (integrated current alt) + Ascent/Descent
+    public static const PAGE_VECTOR = 4;         // Page 5: Avionics Compass Tape/Heading + Giant Pace
+    public static const PAGE_CLOCK_SUNSET = 5;   // Page 6: Giant Clock + Day/Date + Sunset Countdown
+    public static const PAGE_COUNT = 6;
+
+    private const FIT_FIELD_STEPS_ID = 0;
+    private const FIT_FIELD_STRAP_HR_ID = 1;
+
+    public var hrm as HrmManager;
+    public var zones as ZoneTracker;
+    public var hrSeries as FullSeriesBuffer;
+    public var elevSeries as FullSeriesBuffer;
+    public var stepTracker as StepSegmentTracker;
+
+    private var mUiTimer as Timer.Timer;
+    private var mMode as Number = MODE_WALK;
+    private var mPhase as Number = PHASE_LOBBY;
+    private var mPage as Number = PAGE_HR_TREND;
+
+    // Pre-start missing-strap warning gate: first press warns, second press confirms wrist HR.
+    // Stored as nullable start timestamp (NEVER -1, because System.getTimer() is negative after 24.85d uptime!).
+    private var mArmWristStartAtMs as Number? = null;
+
+    private var mSession as ActivityRecording.Session? = null;
+    private var mFitStepsField as FitContributor.Field? = null;
+    private var mFitStrapHrField as FitContributor.Field? = null;
+
+    // Live GPS & Location state
+    private var mGpsQuality as Position.Quality = Position.QUALITY_NOT_AVAILABLE;
+    private var mLatDeg as Float? = null;
+    private var mLonDeg as Float? = null;
+
+    // Cached solar readout (recomputed once per minute)
+    private var mSolarCache as Dictionary? = null;
+    private var mSolarMinuteKey as Number = -1;
+
+    // Live workout counters & summary snapshot
+    private var mActiveSeconds as Number = 0;
+    private var mSystemHr as Number? = null;
+    private var mAvgHrSum as Number = 0;
+    private var mAvgHrCount as Number = 0;
+    private var mMaxHr as Number = 0;
+    private var mLapCount as Number = 0;
+    private var mLapBannerAtMs as Number? = null;
+
+    private var mSavedSummaryDistM as Float = 0.0f;
+    private var mSavedSummaryTimerMs as Number = 0;
+    private var mSavedSummarySteps as Number = 0;
+    private var mSavedSummaryAvgHr as Number = 0;
+    private var mSavedSummaryTe as Float = -1.0f;
+
+    public function initialize() {
+        hrm = new HrmManager();
+        zones = new ZoneTracker(null);
+        hrSeries = new FullSeriesBuffer();
+        elevSeries = new FullSeriesBuffer();
+        stepTracker = new StepSegmentTracker();
+        mUiTimer = new Timer.Timer();
+
+        loadPreferences();
+    }
+
+    private function loadPreferences() as Void {
+        try {
+            var savedMode = Application.Storage.getValue("sportMode");
+            if (savedMode instanceof Number && (savedMode == MODE_WALK || savedMode == MODE_HIKE)) {
+                mMode = savedMode;
+            }
+            var savedLoc = Application.Storage.getValue("lastLoc");
+            if (savedLoc instanceof Array && savedLoc.size() >= 2) {
+                if (SolarHelper.validDeg(savedLoc[0], savedLoc[1])) {
+                    mLatDeg = (savedLoc[0] as Numeric).toFloat();
+                    mLonDeg = (savedLoc[1] as Numeric).toFloat();
+                }
+            }
+        } catch (e) {
+        }
+    }
+
+    public function startAppServices() as Void {
+        try {
+            Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE]);
+            Sensor.enableSensorEvents(method(:onSensorEvent));
+        } catch (e) {
+        }
+        try {
+            Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPositionEvent));
+        } catch (e) {
+        }
+        hrm.startListening();
+        mUiTimer.start(method(:onSecondTimer), 1000, true);
+    }
+
+    public function stopAppServices() as Void {
+        mUiTimer.stop();
+        if (mSession != null && mSession.isRecording()) {
+            try {
+                mSession.stop();
+            } catch (e) {
+            }
+        }
+        try {
+            Sensor.enableSensorEvents(null);
+        } catch (e) {
+        }
+        try {
+            Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPositionEvent));
+        } catch (e) {
+        }
+        hrm.stopListening();
+    }
+
+    public function onSensorEvent(info as Sensor.Info) as Void {
+        if (info.heartRate != null && info.heartRate > 0) {
+            mSystemHr = info.heartRate;
+        }
+    }
+
+    public function onPositionEvent(info as Position.Info) as Void {
+        if (info.accuracy != null) {
+            mGpsQuality = info.accuracy;
+        }
+        if (info.position != null) {
+            var deg = info.position.toDegrees();
+            if (deg.size() >= 2 && SolarHelper.validDeg(deg[0], deg[1])) {
+                var la = deg[0].toFloat();
+                var lo = deg[1].toFloat();
+                var changed = (mLatDeg == null || mLonDeg == null
+                    || (la - mLatDeg).abs() > 0.08f
+                    || (lo - mLonDeg).abs() > 0.08f);
+                mLatDeg = la;
+                mLonDeg = lo;
+                if (changed) {
+                    mSolarMinuteKey = -1;
+                    try {
+                        Application.Storage.setValue("lastLoc", [la, lo]);
+                    } catch (e) {
+                    }
+                }
+            }
+        }
+    }
+
+    public function onSecondTimer() as Void {
+        var nowMs = System.getTimer();
+        var ai = Activity.getActivityInfo();
+
+        if (ai != null) {
+            if (ai.currentHeartRate != null && ai.currentHeartRate > 0) {
+                mSystemHr = ai.currentHeartRate;
+            }
+            if (ai.currentLocationAccuracy != null && ai.currentLocationAccuracy > mGpsQuality) {
+                mGpsQuality = ai.currentLocationAccuracy;
+            }
+            if (mLatDeg == null && ai.currentLocation != null) {
+                var deg = ai.currentLocation.toDegrees();
+                if (deg.size() >= 2 && SolarHelper.validDeg(deg[0], deg[1])) {
+                    mLatDeg = deg[0].toFloat();
+                    mLonDeg = deg[1].toFloat();
+                }
+            }
+        }
+
+        var isWorkoutActive = (mPhase == PHASE_ACTIVE);
+        hrm.onSecondTickWithHr(nowMs, isWorkoutActive || mPhase == PHASE_PAUSED, mSystemHr);
+
+        if (mArmWristStartAtMs != null && Fmt.elapsedMs(nowMs, mArmWristStartAtMs) > 10000) {
+            mArmWristStartAtMs = null;
+        }
+
+        if (mPhase == PHASE_ACTIVE) {
+            mActiveSeconds += 1;
+            var hr = effectiveHeartRate();
+            var rawSteps = readRawDailySteps();
+            var distM = (ai != null) ? ai.elapsedDistance : null;
+            var altM = (ai != null) ? ai.altitude : null;
+
+            var deltaDistM = stepTracker.onActiveTick(rawSteps, distM, altM, mActiveSeconds);
+            zones.recordTick(hr, 1, deltaDistM);
+            hrSeries.pushSecond(hr);
+            elevSeries.pushSecond((altM != null) ? Fmt.round(altM) : null);
+
+            if (hr != null && hr > 0) {
+                mAvgHrSum += hr;
+                mAvgHrCount += 1;
+                if (hr > mMaxHr) {
+                    mMaxHr = hr;
+                }
+            }
+
+            // Write live FIT developer fields
+            if (mFitStepsField != null) {
+                try {
+                    mFitStepsField.setData(stepTracker.totalSteps());
+                } catch (e) {
+                }
+            }
+            var strapOnly = hrm.strapBpm();
+            if (mFitStrapHrField != null && strapOnly != null) {
+                try {
+                    mFitStrapHrField.setData(strapOnly);
+                } catch (e) {
+                }
+            }
+        }
+
+        refreshSolarIfNeeded();
+        WatchUi.requestUpdate();
+    }
+
+    private function readRawDailySteps() as Number? {
+        try {
+            var ami = ActivityMonitor.getInfo();
+            if (ami != null && ami.steps != null) {
+                return ami.steps;
+            }
+        } catch (e) {
+        }
+        return null;
+    }
+
+    private function refreshSolarIfNeeded() as Void {
+        var nowSec = Time.now().value();
+        var minKey = (nowSec / 60).toNumber();
+        if (minKey == mSolarMinuteKey && mSolarCache != null) {
+            return;
+        }
+
+        if (mLatDeg == null || mLonDeg == null) {
+            try {
+                if (Toybox has :Weather) {
+                    var wx = Weather.getCurrentConditions();
+                    if (wx != null && wx.observationLocationPosition != null) {
+                        var wdeg = wx.observationLocationPosition.toDegrees();
+                        if (wdeg.size() >= 2 && SolarHelper.validDeg(wdeg[0], wdeg[1])) {
+                            mLatDeg = wdeg[0].toFloat();
+                            mLonDeg = wdeg[1].toFloat();
+                        }
+                    }
+                }
+            } catch (e) {
+            }
+        }
+
+        if (mLatDeg != null && mLonDeg != null) {
+            var tzSec = System.getClockTime().timeZoneOffset;
+            mSolarCache = SolarHelper.compute(nowSec, mLatDeg, mLonDeg, tzSec);
+            mSolarMinuteKey = minKey;
+        }
+    }
+
+    // --- Sport Mode & Navigation ---
+
+    public function mode() as Number {
+        return mMode;
+    }
+
+    public function modeName() as String {
+        return (mMode == MODE_HIKE) ? "HIKE" : "WALK";
+    }
+
+    public function toggleMode() as Void {
+        if (mPhase != PHASE_LOBBY) {
+            return;
+        }
+        setMode((mMode == MODE_WALK) ? MODE_HIKE : MODE_WALK);
+    }
+
+    public function setMode(newMode as Number) as Void {
+        if (mPhase != PHASE_LOBBY) {
+            return;
+        }
+        var target = (newMode == MODE_HIKE) ? MODE_HIKE : MODE_WALK;
+        var changed = (target != mMode);
+        mMode = target;
+        mArmWristStartAtMs = null;
+        try {
+            Application.Storage.setValue("sportMode", mMode);
+        } catch (e) {
+        }
+        if (changed) {
+            hrm.feedbackTick();
+        }
+        WatchUi.requestUpdate();
+    }
+
+    public function phase() as Number {
+        return mPhase;
+    }
+
+    public function page() as Number {
+        return mPage;
+    }
+
+    public function setPage(p as Number) as Void {
+        if (p >= 0 && p < PAGE_COUNT) {
+            mPage = p;
+            WatchUi.requestUpdate();
+        }
+    }
+
+    public function nextPage() as Void {
+        mPage = (mPage + 1) % PAGE_COUNT;
+        WatchUi.requestUpdate();
+    }
+
+    public function prevPage() as Void {
+        mPage = (mPage + PAGE_COUNT - 1) % PAGE_COUNT;
+        WatchUi.requestUpdate();
+    }
+
+    public function isWristOverrideArmed() as Boolean {
+        return mArmWristStartAtMs != null
+            && Fmt.elapsedMs(System.getTimer(), mArmWristStartAtMs) <= 10000;
+    }
+
+    // Handles pressing START in the Pre-Start Lobby:
+    //   - If HRM 600 is connected: starts recording immediately.
+    //   - If HRM 600 is NOT connected: first press vibrates and arms a 10s confirmation
+    //     banner ("NO HRM STRAP — Press START again for Wrist HR, or Tap Top to Reconnect").
+    public function requestStartFromLobby() as Void {
+        if (mPhase != PHASE_LOBBY) {
+            return;
+        }
+        if (!hrm.isConnected() && !isWristOverrideArmed()) {
+            mArmWristStartAtMs = System.getTimer();
+            try {
+                var ds = System.getDeviceSettings();
+                if (Toybox has :Attention) {
+                    if (ds.vibrateOn && (Attention has :vibrate)) {
+                        Attention.vibrate([new Attention.VibeProfile(90, 220)]);
+                    }
+                    if (ds.tonesOn && (Attention has :playTone)) {
+                        Attention.playTone(Attention.TONE_LOUD_BEEP);
+                    }
+                }
+            } catch (e) {
+            }
+            WatchUi.requestUpdate();
+            return;
+        }
+
+        mArmWristStartAtMs = null;
+        beginRecordingSession();
+    }
+
+    private function beginRecordingSession() as Void {
+        zones.loadFromProfile();
+        zones.reset();
+        hrSeries.reset();
+        elevSeries.reset();
+        stepTracker.reset();
+        mActiveSeconds = 0;
+        mAvgHrSum = 0;
+        mAvgHrCount = 0;
+        mMaxHr = 0;
+        mLapCount = 0;
+        mPage = PAGE_HR_TREND;
+
+        if (!hrm.isConnected()) {
+            hrm.markStartedWithoutStrap();
+        }
+
+        if (Toybox has :ActivityRecording) {
+            var sport = (mMode == MODE_HIKE) ? Activity.SPORT_HIKING : Activity.SPORT_WALKING;
+            var label = (mMode == MODE_HIKE) ? "Hike" : "Walk";
+            mSession = ActivityRecording.createSession({
+                :name => label,
+                :sport => sport,
+                :subSport => Activity.SUB_SPORT_GENERIC
+            });
+
+            if (mSession != null) {
+                setupFitFields(mSession);
+                mSession.start();
+            }
+        }
+
+        var ai = Activity.getActivityInfo();
+        var initDist = (ai != null) ? ai.elapsedDistance : 0.0f;
+        stepTracker.onStartOrResume(readRawDailySteps(), initDist);
+        mPhase = PHASE_ACTIVE;
+
+        try {
+            var ds = System.getDeviceSettings();
+            if (Toybox has :Attention) {
+                if (ds.vibrateOn && (Attention has :vibrate)) {
+                    Attention.vibrate([new Attention.VibeProfile(85, 160)]);
+                }
+                if (ds.tonesOn && (Attention has :playTone)) {
+                    Attention.playTone(Attention.TONE_START);
+                }
+            }
+        } catch (e) {
+        }
+        WatchUi.requestUpdate();
+    }
+
+    private function setupFitFields(session as ActivityRecording.Session) as Void {
+        mFitStepsField = null;
+        mFitStrapHrField = null;
+        if (!(Toybox has :FitContributor)) {
+            return;
+        }
+        try {
+            mFitStepsField = session.createField(
+                WatchUi.loadResource(Rez.Strings.FitStepsLabel) as String,
+                FIT_FIELD_STEPS_ID,
+                FitContributor.DATA_TYPE_UINT32,
+                {
+                    :mesgType => FitContributor.MESG_TYPE_SESSION,
+                    :units => WatchUi.loadResource(Rez.Strings.FitStepsUnits) as String
+                }
+            );
+        } catch (e) {
+            mFitStepsField = null;
+        }
+        try {
+            mFitStrapHrField = session.createField(
+                WatchUi.loadResource(Rez.Strings.FitStrapHrLabel) as String,
+                FIT_FIELD_STRAP_HR_ID,
+                FitContributor.DATA_TYPE_UINT8,
+                {
+                    :mesgType => FitContributor.MESG_TYPE_RECORD,
+                    :units => WatchUi.loadResource(Rez.Strings.FitStrapHrUnits) as String
+                }
+            );
+        } catch (e) {
+            mFitStrapHrField = null;
+        }
+    }
+
+    public function pauseSession() as Void {
+        if (mPhase != PHASE_ACTIVE) {
+            return;
+        }
+        if (mSession != null && mSession.isRecording()) {
+            mSession.stop();
+        }
+        stepTracker.onPause();
+        mPhase = PHASE_PAUSED;
+        try {
+            var ds = System.getDeviceSettings();
+            if (Toybox has :Attention) {
+                if (ds.vibrateOn && (Attention has :vibrate)) {
+                    Attention.vibrate([new Attention.VibeProfile(75, 140)]);
+                }
+                if (ds.tonesOn && (Attention has :playTone)) {
+                    Attention.playTone(Attention.TONE_STOP);
+                }
+            }
+        } catch (e) {
+        }
+        WatchUi.requestUpdate();
+    }
+
+    public function resumeSession() as Void {
+        if (mPhase != PHASE_PAUSED) {
+            return;
+        }
+        if (mSession != null && !mSession.isRecording()) {
+            mSession.start();
+        }
+        var ai = Activity.getActivityInfo();
+        stepTracker.onStartOrResume(readRawDailySteps(), (ai != null) ? ai.elapsedDistance : null);
+        mPhase = PHASE_ACTIVE;
+        try {
+            var ds = System.getDeviceSettings();
+            if (Toybox has :Attention) {
+                if (ds.vibrateOn && (Attention has :vibrate)) {
+                    Attention.vibrate([new Attention.VibeProfile(85, 140)]);
+                }
+                if (ds.tonesOn && (Attention has :playTone)) {
+                    Attention.playTone(Attention.TONE_START);
+                }
+            }
+        } catch (e) {
+        }
+        WatchUi.requestUpdate();
+    }
+
+    public function markLap() as Void {
+        if (mPhase != PHASE_ACTIVE || mSession == null) {
+            return;
+        }
+        try {
+            mSession.addLap();
+            mLapCount += 1;
+            mLapBannerAtMs = System.getTimer();
+            var ds = System.getDeviceSettings();
+            if (Toybox has :Attention) {
+                if (ds.vibrateOn && (Attention has :vibrate)) {
+                    Attention.vibrate([new Attention.VibeProfile(80, 150)]);
+                }
+                if (ds.tonesOn && (Attention has :playTone)) {
+                    Attention.playTone(Attention.TONE_LAP);
+                }
+            }
+        } catch (e) {
+        }
+        WatchUi.requestUpdate();
+    }
+
+    public function saveSession() as Void {
+        var ai = Activity.getActivityInfo();
+        mSavedSummaryDistM = (ai != null && ai.elapsedDistance != null) ? ai.elapsedDistance : 0.0f;
+        mSavedSummaryTimerMs = (ai != null && ai.timerTime != null) ? ai.timerTime : (mActiveSeconds * 1000);
+        mSavedSummarySteps = stepTracker.totalSteps();
+        mSavedSummaryAvgHr = averageHeartRateValue();
+        mSavedSummaryTe = (ai != null && ai.trainingEffect != null) ? ai.trainingEffect : -1.0f;
+
+        if (mFitStepsField != null) {
+            try {
+                mFitStepsField.setData(mSavedSummarySteps);
+            } catch (e) {
+            }
+        }
+        if (mSession != null) {
+            try {
+                if (mSession.isRecording()) {
+                    mSession.stop();
+                }
+                mSession.save();
+            } catch (e) {
+            }
+            mSession = null;
+        }
+        mFitStepsField = null;
+        mFitStrapHrField = null;
+        stepTracker.onPause();
+        mPhase = PHASE_SAVED;
+        WatchUi.requestUpdate();
+    }
+
+    public function discardSession() as Void {
+        if (mSession != null) {
+            try {
+                if (mSession.isRecording()) {
+                    mSession.stop();
+                }
+                mSession.discard();
+            } catch (e) {
+            }
+            mSession = null;
+        }
+        mFitStepsField = null;
+        mFitStrapHrField = null;
+        returnToLobby();
+    }
+
+    public function returnToLobby() as Void {
+        zones.reset();
+        hrSeries.reset();
+        elevSeries.reset();
+        stepTracker.reset();
+        mActiveSeconds = 0;
+        mArmWristStartAtMs = null;
+        mLapBannerAtMs = null;
+        mPhase = PHASE_LOBBY;
+        mPage = PAGE_HR_TREND;
+        WatchUi.requestUpdate();
+    }
+
+    // --- Telemetry Getters for Rendering ---
+
+    public function activityInfo() as Activity.Info? {
+        return Activity.getActivityInfo();
+    }
+
+    // Prioritizes packet-verified external HRM strap BPM when connected; falls back to watch OHR.
+    public function effectiveHeartRate() as Number? {
+        var strap = hrm.strapBpm();
+        if (strap != null && strap > 0) {
+            return strap;
+        }
+        var ai = activityInfo();
+        if (ai != null && ai.currentHeartRate != null && ai.currentHeartRate > 0) {
+            return ai.currentHeartRate;
+        }
+        return mSystemHr;
+    }
+
+    public function systemHeartRate() as Number? {
+        var ai = activityInfo();
+        if (ai != null && ai.currentHeartRate != null && ai.currentHeartRate > 0) {
+            return ai.currentHeartRate;
+        }
+        return mSystemHr;
+    }
+
+    public function averageHeartRateValue() as Number {
+        var ai = activityInfo();
+        if (ai != null && ai.averageHeartRate != null && ai.averageHeartRate > 0) {
+            return ai.averageHeartRate;
+        }
+        if (mAvgHrCount > 0) {
+            return Fmt.round(mAvgHrSum.toFloat() / mAvgHrCount.toFloat());
+        }
+        return 0;
+    }
+
+    public function maxHeartRateValue() as Number {
+        var ai = activityInfo();
+        if (ai != null && ai.maxHeartRate != null && ai.maxHeartRate > mMaxHr) {
+            return ai.maxHeartRate;
+        }
+        return mMaxHr;
+    }
+
+    public function gpsQuality() as Position.Quality {
+        return mGpsQuality;
+    }
+
+    public function solarInfo() as Dictionary? {
+        return mSolarCache;
+    }
+
+    public function isLapBannerActive() as Boolean {
+        return mLapBannerAtMs != null
+            && Fmt.elapsedMs(System.getTimer(), mLapBannerAtMs) <= 3000;
+    }
+
+    public function lapCount() as Number {
+        return mLapCount;
+    }
+
+    public function activeSeconds() as Number {
+        return mActiveSeconds;
+    }
+
+    public function savedSummary() as Dictionary {
+        return {
+            :distM => mSavedSummaryDistM,
+            :timerMs => mSavedSummaryTimerMs,
+            :steps => mSavedSummarySteps,
+            :avgHr => mSavedSummaryAvgHr,
+            :te => mSavedSummaryTe
+        };
+    }
+}
