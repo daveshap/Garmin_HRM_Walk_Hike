@@ -292,3 +292,55 @@ steps alongside GPS distance, and hiking/mountaineering trail & sunset telemetry
      (`-800,000,000`, ~34 days uptime) and `INT32_MAX -> INT32_MIN` wraparound
      across Lobby lock, active ticks, drop, `15s -> 0s` reconnect countdown, and
      packet lock recovery (`14/14 PASSED`).
+
+
+========================================================================================================
+9. SIX-PAGE "FIGHTER-PILOT AVIONICS" UI REDESIGN & V4 -> V6 BLIND VISUAL VERIFICATION
+========================================================================================================
+- Hardware Milestone Confirmed (5:11 PM EST):
+  - Physical Forerunner 965 + Garmin HRM 600 verification confirmed full HRM
+    connection stability across Pre-Start Lobby and active recording (`"IT WORKS."`).
+- User UX/UI Remit:
+  - Replace the dense 3-page workout layout with 6 big, friendly, thematic
+    "fighter-pilot avionics" pages (`RobotoCondensedBold` up to `:size => 134`),
+    enforcing strict single-source deduplication (show every datum once, remove
+    microscopic pressure/footer clocks) and showing BOTH external HRM Strap
+    status and GPS status persistently at the top of every active page:
+    1. `PAGE_HR_TREND` (Page 1): Current HR + Zone badge + full-activity HR trend line (nothing else).
+    2. `PAGE_PROGRESS` (Page 2): Total Distance + Active Time + Activity Steps.
+    3. `PAGE_ZONES` (Page 3): Cumulative Zone Minutes (`Z5 .. Z1`).
+    4. `PAGE_ALTITUDE` (Page 4): Shaded Elevation trend profile with current
+       altitude rolled directly into the live curve endpoint + Ascent / Descent.
+    5. `PAGE_VECTOR` (Page 5): Open HUD sliding compass tape + `NW 318°` + Current Pace (`PACE / MI`).
+    6. `PAGE_CLOCK_SUNSET` (Page 6): Day & Date + Time of Day + Sunset/Sunrise countdown.
+- Iterative Blind Visual Audit Refinements (`V4 -> V5 -> V6`):
+  1. Independent Top Annunciators (`[ STRAP ]` + `[ GPS ]`, `y = 38..76`):
+     - Separated HRM and GPS into independent symmetrically centered tiles so a
+       strap dropout (`↻ NO STRAP` solid vivid-red master warning) never creates
+       an ambiguous mixed red/green capsule with `GPS`.
+  2. Strict HR Zone Color Integrity on Strap Drop (V5 -> V6):
+     - Reserved `Z1..Z5` colors exclusively for Heart Rate Zones. On strap drop,
+       Page 1's giant BPM shifts to neutral warm-white (never Zone-4-like amber!),
+       the Zone pill switches to a hollow outline in its true Zone color
+       (matching the chart dot below), and a crimson-bordered `WRIST` caution
+       pill lights up beneath it.
+  3. Continuous Curve Endpoints & True-Range HR Scaling:
+     - Scaled Page 1's HR trend Y-axis strictly to observed `[minV - 4 .. maxV + 4]`,
+       optically aligned `maxV`/`minV` right-column bounds with digit cap centers,
+       and replaced `r = 8` `Pal.BG` cutouts with continuous-line white-core
+       beacon dots (`r = 6` + `r = 2`) so steep drops never detach from the dot.
+  4. Tabular Colon-Pinned Zone Durations, Bold Altitude Bug, & Colon Pace:
+     - Pinned Page 3 `MM:SS` colons vertically using explicit `TEXT_JUSTIFY_LEFT`
+       from `dc.getTextWidthInPixels(...)` (avoiding Garmin's `TEXT_JUSTIFY_RIGHT (0)
+       | TEXT_JUSTIFY_VCENTER (4)` VectorFont center-fallback quirk).
+     - Upgraded Page 4's integrated live altitude bug to bold `fB24` unit sub-label
+       (`[ 1,842 / FT ]`), widening the terrain curve by `+16 px`.
+     - Standardized Page 5 pace to `PACE / MI` (`/ KM`) with `15:17` colon notation.
+- Final Verification Gate:
+  - Uncontaminated Blind Visual Audit V6: **8 / 8 screens PASS (`Overall: PASS`)**.
+  - Static & `.mbc` Binary Audit (`node .\tools\check_walk_hike.js`): **ALL PASS**.
+  - Native FR965 Simulator Unit Tests (`monkeydo ... fr965 /t`): **14 / 14 PASSED**.
+  - Signed Release `.prg` (`-r -O 2p -w`, `0` warnings): **`54,508` bytes**,
+    `56.1 / 763.6 kB` (`7.3%`) live FR965 VM RAM, written identically to both
+    `C:\Garmin_HRM_Walk_Hike\bin\Garmin_HRM_Walk_Hike.prg` and
+    `C:\Garmin_HRM_Walk_Hike\source\Garmin_HRM_Walk_Hike.prg`.

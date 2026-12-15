@@ -18,18 +18,19 @@
 ### Option A — VS Code
 1. Open `C:\Garmin_HRM_Walk_Hike` in VS Code (**File → Open Folder**).
 2. Press **Ctrl+Shift+P** → **Monkey C: Build for Device**.
-3. Choose **Forerunner 965 (`fr965`)** and **Release**, and output `WalkHikeHRM.prg` into `bin\`.
+3. Choose **Forerunner 965 (`fr965`)** and **Release**, and output `Garmin_HRM_Walk_Hike.prg` into `bin\` (or `source\`).
 
 ### Option B — PowerShell CLI
-Replace `$myKey` with your real `.der` key path outside the repo:
+Replace `$myKey` with your real signing key path outside the repo:
 
 ```powershell
 $sdkBin = "$env:APPDATA\Garmin\ConnectIQ\Sdks\connectiq-sdk-win-9.2.0-2026-06-09-92a1605b2\bin"
-$myKey  = "C:\Users\YOUR_NAME\Documents\GarminKeys\developer_key.der"
+$myKey  = "C:\Users\YOUR_NAME\developer_key"
 
 Set-Location "C:\Garmin_HRM_Walk_Hike"
 New-Item -ItemType Directory -Force .\bin | Out-Null
-& "$sdkBin\monkeyc.bat" -f .\monkey.jungle -d fr965 -o .\bin\WalkHikeHRM.prg -y $myKey -r -O 2p -w
+& "$sdkBin\monkeyc.bat" -f .\monkey.jungle -d fr965 -o .\bin\Garmin_HRM_Walk_Hike.prg -y $myKey -r -O 2p -w
+Copy-Item .\bin\Garmin_HRM_Walk_Hike.prg .\source\Garmin_HRM_Walk_Hike.prg -Force
 ```
 
 Confirm the output ends with **`BUILD SUCCESSFUL`** and zero warnings.
@@ -40,7 +41,7 @@ Confirm the output ends with **`BUILD SUCCESSFUL`** and zero warnings.
 
 1. Plug your Forerunner 965 into Windows over USB.
 2. Open File Explorer → **Forerunner 965 → Internal Storage → `GARMIN\APPS`**.
-3. Copy **`WalkHikeHRM.prg`** into **`GARMIN\APPS`** (safe alongside `SkyRing.prg`—they have distinct manifest UUIDs and filenames).
+3. Copy **`Garmin_HRM_Walk_Hike.prg`** into **`GARMIN\APPS`** (safe alongside `SkyRing.prg`—they have distinct manifest UUIDs and filenames).
 4. Unplug the watch.
 5. Press the top-right **START** button on your FR965 to open your Activities & Apps list; scroll down (or pin to Favorites) to launch **Walk / Hike HRM**.
 
@@ -60,10 +61,11 @@ $sdkBin = "$env:APPDATA\Garmin\ConnectIQ\Sdks\connectiq-sdk-win-9.2.0-2026-06-09
 $myKey  = "C:\Users\YOUR_NAME\Documents\GarminKeys\developer_key.der"
 
 Set-Location "C:\Garmin_HRM_Walk_Hike"
-& "$sdkBin\monkeyc.bat" -f .\monkey-tests.jungle -d fr965 -o .\bin\WalkHikeHRM-tests.prg -y $myKey -t -w
+& "$sdkBin\monkeyc.bat" -f .\monkey-tests.jungle -d fr965 -o .\bin\Garmin_HRM_Walk_Hike_test.prg -y $myKey --unit-test -w
 Start-Process "$sdkBin\simulator.exe"
 Start-Sleep -Seconds 4
-& "$sdkBin\monkeydo.bat" .\bin\WalkHikeHRM-tests.prg fr965 /t
+& "$sdkBin\monkeydo.bat" .\bin\Garmin_HRM_Walk_Hike_test.prg fr965 /t
+Remove-Item .\bin\Garmin_HRM_Walk_Hike_test.prg* -Force -ErrorAction SilentlyContinue
 ```
 *(Note: On Windows, `monkeyc.bat` takes `-t`, whereas `monkeydo.bat` takes `/t`.)*
 
