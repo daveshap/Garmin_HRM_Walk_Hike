@@ -279,6 +279,15 @@ class WalkHikeDelegate extends WatchUi.BehaviorDelegate {
         return true;
     }
 
+    // Pause menu item order:
+    //   1. Resume
+    //   2. Save Activity (always directly below Resume for instant STOP -> DOWN -> START muscle memory)
+    //   3. Reconnect HRM Now (ONLY shown when external HRM is NOT actively connected)
+    //   4. Discard
+    public static function shouldShowPauseReconnect(strapConnected as Boolean) as Boolean {
+        return !strapConnected;
+    }
+
     private function pushPauseMenu() as Void {
         var menu = new WatchUi.Menu2({:title => mSession.modeName() + " PAUSED"});
         menu.addItem(new WatchUi.MenuItem(
@@ -286,13 +295,15 @@ class WalkHikeDelegate extends WatchUi.BehaviorDelegate {
             null, :resume, null
         ));
         menu.addItem(new WatchUi.MenuItem(
-            WatchUi.loadResource(Rez.Strings.MenuReconnect) as String,
-            hrmSubLabel(), :reconnect, null
-        ));
-        menu.addItem(new WatchUi.MenuItem(
             WatchUi.loadResource(Rez.Strings.MenuSave) as String,
             null, :save, null
         ));
+        if (shouldShowPauseReconnect(mSession.hrm.isConnected())) {
+            menu.addItem(new WatchUi.MenuItem(
+                WatchUi.loadResource(Rez.Strings.MenuReconnect) as String,
+                hrmSubLabel(), :reconnect, null
+            ));
+        }
         menu.addItem(new WatchUi.MenuItem(
             WatchUi.loadResource(Rez.Strings.MenuDiscard) as String,
             null, :discard, null

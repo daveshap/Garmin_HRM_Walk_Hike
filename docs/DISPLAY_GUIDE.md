@@ -28,7 +28,7 @@ Across all **6 active workout pages**, two independent status tiles sit symmetri
 ### Physical 5-Button Layout
 | FR965 Button | In Pre-Start Lobby | During Active Workout | While Paused |
 | --- | --- | --- | --- |
-| **START / STOP** (top-right) | Start activity (1st press warns if no HRM; 2nd press starts on Wrist HR) | Pause timer & open Pause Menu (`Resume`, `Reconnect HRM`, `Save`, `Discard`) | Open Pause Menu |
+| **START / STOP** (top-right) | Start activity (1st press warns if no HRM; 2nd press starts on Wrist HR) | Pause timer & open Pause Menu (`Resume`, `Save Activity`, `[Reconnect HRM if disconnected]`, `Discard`) | Open Pause Menu |
 | **UP** (middle-left) | Toggle `WALK` ↔ `HIKE` | Previous Page (`1 ← 2 ← ... ← 6`) | Previous Page |
 | **Hold UP / MENU** | Open Options (`Reconnect HRM`, `Mode`, `Forget Saved Strap`) | Open Options (`Reconnect HRM`, `Mark Lap`, `Forget Saved Strap`) | Open Options |
 | **DOWN** (bottom-left) | Toggle `WALK` ↔ `HIKE` | Next Page (`1 → 2 → ... → 6`) | Next Page |

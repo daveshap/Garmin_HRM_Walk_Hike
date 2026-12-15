@@ -6,7 +6,7 @@
 - **Connect IQ SDK 9.2.0 (`fr965`, API 5.2) Release Build:**
   `monkeyc.bat -f .\monkey.jungle -d fr965 -y C:\Users\daves\developer_key -r -O 2p -w -o .\bin\Garmin_HRM_Walk_Hike.prg` → **`BUILD SUCCESSFUL`**, **`0` warnings**, **`54,508` bytes `.prg`** (copied identically to both `bin\Garmin_HRM_Walk_Hike.prg` and `source\Garmin_HRM_Walk_Hike.prg`).
 - **Connect IQ SDK 9.2.0 (`fr965`) Unit-Test Build:**
-  `monkeyc.bat -f .\monkey-tests.jungle -d fr965 -y C:\Users\daves\developer_key --unit-test -w -o .\bin\Garmin_HRM_Walk_Hike_test.prg` → **`BUILD SUCCESSFUL`**, **`0` warnings**, 14 native `(:test)` functions compiled.
+  `monkeyc.bat -f .\monkey-tests.jungle -d fr965 -y C:\Users\daves\developer_key --unit-test -w -o .\bin\Garmin_HRM_Walk_Hike_test.prg` → **`BUILD SUCCESSFUL`**, **`0` warnings**, 15 native `(:test)` functions compiled.
 - **Host Static & Binary Audit (`node .\tools\check_walk_hike.js`):**
   - **PASS** — `String.equals()` enforcement and 32-bit signed `System.getTimer()` negative-sentinel ban across all 10 Monkey C modules (`0` identity `== "..."` hazards, `0` `-1` / `< 0` / `>= 0` timestamp sentinels).
   - **PASS** — Compiled `.mbc` BMFont binary cache verified via `zlib` glyph stream inflation to contain true 4-shade (`[0, 1, 2, 3]`) grayscale antialiasing with zero Lanczos/RGBA-alpha halo inflation.
@@ -31,8 +31,9 @@ Executed inside the official Connect IQ 9.2.0 **Forerunner 965 (`006-B4315-00`, 
 12. `hrmManagerHandlesNegativeUptimeAnd32BitWraparoundWithoutThrashOrFreeze` — **PASS**
 13. `zoneTrackerAccumulatesCumulativeMinutesAndDistance` — **PASS**
 14. `stepTrackerExcludesPausedStepsAndHandlesMidnightReset` — **PASS**
+15. `pauseMenuHidesReconnectWhenStrapConnectedAndBelowZ1UsesZ0Palette` — **PASS**
 
-**Total: `14 / 14 PASSED` (`failed=0, errors=0`).**
+**Total: `15 / 15 PASSED` (`failed=0, errors=0`).**
 
 Live foreground execution in the FR965 simulator across Pre-Start Lobby and all 6 workout pages measured **`56.1 / 763.6 kB` (`7.3%`)** total memory usage with zero stdout/stderr VM errors.
 

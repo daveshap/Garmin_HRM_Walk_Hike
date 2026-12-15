@@ -358,7 +358,7 @@ class WalkHikeView extends WatchUi.View {
         var pillH = 38;
         var pillR = 19;
 
-        var isNominal = (st == HrmManager.STATE_CONNECTED);
+        var isNominal = hrm.isConnected();
         var hrmW = isNominal ? 128 : 148;
         var gpsW = 92;
         var tileGap = 8;
@@ -447,20 +447,29 @@ class WalkHikeView extends WatchUi.View {
         var badgeMidX = badgeX + (badgeW / 2).toNumber();
         var zLabel = (zone >= 1) ? ("Z" + zone.format("%d")) : ((zone == 0) ? "<Z1" : "Z-");
 
-        if (strapConnected && hasHr && zone >= 1) {
-            // Nominal Strap Lock: solid zone-colored avionics pill
-            drawPill(dc, badgeX, 106, badgeW, 50, 14, zCol, zCol, 0);
-            dc.setColor(0x05070A, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(badgeMidX, 131, fB38, zLabel, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        if (strapConnected) {
+            // Nominal Strap Lock (including <Z1 warmup below Zone 1, Z1..Z5, or awaiting first sample):
+            // NEVER render the red WRIST fallback pill while the external strap is connected.
+            var zLabelFont = (zLabel.length() > 2) ? fB28 : fB38;
+            if (hasHr) {
+                drawPill(dc, badgeX, 106, badgeW, 50, 14, zCol, zCol, 0);
+                dc.setColor(0x05070A, Graphics.COLOR_TRANSPARENT);
+                dc.drawText(badgeMidX, 131, zLabelFont, zLabel, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            } else {
+                drawPill(dc, badgeX, 106, badgeW, 50, 14, 0x0A1018, Pal.SUBTLE, 2);
+                dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+                dc.drawText(badgeMidX, 131, zLabelFont, zLabel, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            }
 
             dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
             dc.drawText(badgeMidX, 180, fB28, "BPM", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         } else {
             // Degraded Wrist Fallback: hollow true-Zone pill + explicit crimson [ WRIST ] caution pill
-            var zBorder = (hasHr && zone >= 1) ? zCol : Pal.SUBTLE;
+            var zBorder = hasHr ? zCol : Pal.SUBTLE;
+            var zLabelFont = (zLabel.length() > 2) ? fB28 : fB38;
             drawPill(dc, badgeX, 102, badgeW, 48, 14, 0x0A1018, zBorder, 2);
             dc.setColor(zBorder, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(badgeMidX, 126, fB38, zLabel, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            dc.drawText(badgeMidX, 126, zLabelFont, zLabel, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
             drawPill(dc, badgeX - 3, 158, badgeW + 6, 32, 10, Pal.HRM_DROP_BG, Pal.HRM_DROP, 2);
             dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);

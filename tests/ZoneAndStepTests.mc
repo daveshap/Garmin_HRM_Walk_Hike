@@ -49,3 +49,19 @@ function stepTrackerExcludesPausedStepsAndHandlesMidnightReset(logger as Test.Lo
     Test.assertEqual(st.totalSteps(), 97);
     return true;
 }
+
+(:test)
+function pauseMenuHidesReconnectWhenStrapConnectedAndBelowZ1UsesZ0Palette(logger as Test.Logger) as Boolean {
+    var session = new WorkoutSession();
+    var nowMs = 50000;
+    Test.assertEqual(session.hrm.isConnected(), false);
+    Test.assertEqual(WalkHikeDelegate.shouldShowPauseReconnect(session.hrm.isConnected()), true);
+
+    // Strap connects at resting/warmup 74 BPM (<Z1, zone == 0):
+    session.hrm.onExternalHrPacket(74, "ANT+", 33112, nowMs);
+    Test.assertEqual(session.hrm.isConnected(), true);
+    Test.assertEqual(session.zones.zoneForBpm(session.effectiveHeartRate()), 0);
+    Test.assertEqual(Pal.zoneColor(0), Pal.Z0);
+    Test.assertEqual(WalkHikeDelegate.shouldShowPauseReconnect(session.hrm.isConnected()), false);
+    return true;
+}

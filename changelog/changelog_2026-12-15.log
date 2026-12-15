@@ -344,3 +344,25 @@ steps alongside GPS distance, and hiking/mountaineering trail & sunset telemetry
     `56.1 / 763.6 kB` (`7.3%`) live FR965 VM RAM, written identically to both
     `C:\Garmin_HRM_Walk_Hike\bin\Garmin_HRM_Walk_Hike.prg` and
     `C:\Garmin_HRM_Walk_Hike\source\Garmin_HRM_Walk_Hike.prg`.
+
+
+========================================================================================================
+10. ON-WATCH BUG FIX (<Z1 WARMUP FALSE `WRIST` PILL) & PAUSE MENU STREAMLINING
+========================================================================================================
+- On-Watch Bug Caught & Fixed (`WalkHikeView.mc`):
+  - Symptom: On Page 1 (HR & Trend), when `STRAP` was green/connected at resting
+    or warmup heart rates below Zone 1 (`zone == 0`, `<Z1`), the red `WRIST`
+    badge still rendered beneath the Zone pill.
+  - Root Cause: `if (strapConnected && hasHr && zone >= 1)` fell through to the
+    `else` (Degraded Wrist Fallback) branch whenever `zone == 0` (`<Z1`).
+  - Fix: Branched strictly on `if (strapConnected)` (and unified the top header's
+    `isNominal` check on `hrm.isConnected()`), rendering a clean solid `<Z1`
+    (`Pal.Z0`) pill + `BPM` whenever `strapConnected == true` and reserving the
+    red `WRIST` badge strictly for `!strapConnected`.
+- Pause Menu Streamlining (`WalkHikeDelegate.mc`):
+  - Placed `Save Activity` directly below `Resume` (`STOP -> DOWN -> START` saves
+    immediately) and hid `Reconnect HRM Now` from the Pause Menu whenever
+    `mSession.hrm.isConnected()` is `true` (automatically surfaces below `Save
+    Activity` if disconnected; always available in `Hold UP -> HRM & OPTIONS`).
+  - Added native FR965 unit test `pauseMenuHidesReconnectWhenStrapConnectedAndBelowZ1UsesZ0Palette`
+    (`15 / 15 PASSED`).
