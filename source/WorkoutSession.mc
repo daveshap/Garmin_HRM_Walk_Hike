@@ -35,6 +35,12 @@ class WorkoutSession {
     public static const PAGE_HILL_IMPACT = 7;    // Page 8: Unified Hill & Effort Impact (Grade/Cost + HR/BR/HRV Surge)
     public static const PAGE_COUNT = 8;
 
+    public static const SUMMARY_TOTALS = 0;        // AAR Page 1: Distance, Time, Avg Pace & Steps
+    public static const SUMMARY_LOAD_RATIO = 1;    // AAR Page 2: Acute:Chronic Load Ratio + 0.8..1.3 Gauge + Acute/Chronic
+    public static const SUMMARY_LOAD_RECOVERY = 2; // AAR Page 3: Exercise Load, Training Effect, Recovery & Calories
+    public static const SUMMARY_CARDIO_ELEV = 3;   // AAR Page 4: Avg HR, Max HR, Ascent & Descent
+    public static const SUMMARY_PAGE_COUNT = 4;
+
     private const FIT_FIELD_STEPS_ID = 0;
     private const FIT_FIELD_STRAP_HR_ID = 1;
     private const FIT_FIELD_HRV_ID = 2;
@@ -46,11 +52,13 @@ class WorkoutSession {
     public var elevSeries as FullSeriesBuffer;
     public var stepTracker as StepSegmentTracker;
     public var cardio as CardioRespEngine;
+    public var loadEngine as LoadHistoryEngine;
 
     private var mUiTimer as Timer.Timer;
     private var mMode as Number = MODE_WALK;
     private var mPhase as Number = PHASE_LOBBY;
     private var mPage as Number = PAGE_HR_TREND;
+    private var mSummaryPage as Number = SUMMARY_TOTALS;
 
     // Pre-start missing-strap warning gate: first press warns, second press confirms wrist HR.
     // Stored as nullable start timestamp (NEVER -1, because System.getTimer() is negative after 24.85d uptime!).
@@ -83,9 +91,21 @@ class WorkoutSession {
 
     private var mSavedSummaryDistM as Float = 0.0f;
     private var mSavedSummaryTimerMs as Number = 0;
+    private var mSavedSummaryAvgSpd as Float = 0.0f;
     private var mSavedSummarySteps as Number = 0;
+    private var mSavedSummaryCalories as Number = 0;
     private var mSavedSummaryAvgHr as Number = 0;
+    private var mSavedSummaryMaxHr as Number = 0;
+    private var mSavedSummaryAscentM as Number = 0;
+    private var mSavedSummaryDescentM as Number = 0;
     private var mSavedSummaryTe as Float = -1.0f;
+    private var mSavedSummaryRecHrs as Number = -1;
+    private var mSavedWorkoutLoad as Number = 0;
+    private var mSavedAcuteLoad as Number = 0;
+    private var mSavedChronicLoad as Number = 0;
+    private var mSavedAcwr as Float = 1.0f;
+    private var mSavedLoadStatus as Number = LoadHistoryEngine.STATUS_OPTIMAL;
+    private var mSavedStrapPct as Number = 100;
 
     public function initialize() {
         hrm = new HrmManager();
@@ -94,6 +114,7 @@ class WorkoutSession {
         elevSeries = new FullSeriesBuffer();
         stepTracker = new StepSegmentTracker();
         cardio = new CardioRespEngine();
+        loadEngine = new LoadHistoryEngine();
         hrm.attachCardioEngine(cardio);
         mUiTimer = new Timer.Timer();
 
@@ -277,6 +298,7 @@ class WorkoutSession {
 
             var deltaDistM = stepTracker.onActiveTick(rawSteps, distM, altM, mActiveSeconds);
             zones.recordTick(hr, 1, deltaDistM);
+            loadEngine.recordActiveSecond(hr, hrm.isConnected(), cardio.slopeMultiplier());
             hrSeries.pushSecond(hr);
             elevSeries.pushSecond((altM != null) ? Fmt.round(altM) : null);
 
@@ -434,6 +456,27 @@ class WorkoutSession {
         WatchUi.requestUpdate();
     }
 
+    public function summaryPage() as Number {
+        return mSummaryPage;
+    }
+
+    public function setSummaryPage(p as Number) as Void {
+        if (p >= 0 && p < SUMMARY_PAGE_COUNT) {
+            mSummaryPage = p;
+            WatchUi.requestUpdate();
+        }
+    }
+
+    public function nextSummaryPage() as Void {
+        mSummaryPage = (mSummaryPage + 1) % SUMMARY_PAGE_COUNT;
+        WatchUi.requestUpdate();
+    }
+
+    public function prevSummaryPage() as Void {
+        mSummaryPage = (mSummaryPage + SUMMARY_PAGE_COUNT - 1) % SUMMARY_PAGE_COUNT;
+        WatchUi.requestUpdate();
+    }
+
     public function isWristOverrideArmed() as Boolean {
         return mArmWristStartAtMs != null
             && Fmt.elapsedMs(System.getTimer(), mArmWristStartAtMs) <= 10000;
@@ -477,6 +520,7 @@ class WorkoutSession {
         stepTracker.reset();
         var zThresh = zones.thresholds();
         cardio.resetForNewWorkout(zThresh[0], zThresh[5]);
+        loadEngine.resetForNewWorkout(zThresh[0], zThresh[5]);
         mActiveSeconds = 0;
         mAvgHrSum = 0;
         mAvgHrCount = 0;
@@ -657,12 +701,24 @@ class WorkoutSession {
     }
 
     public function saveSession() as Void {
-        var ai = Activity.getActivityInfo();
-        mSavedSummaryDistM = (ai != null && ai.elapsedDistance != null) ? ai.elapsedDistance : 0.0f;
-        mSavedSummaryTimerMs = (ai != null && ai.timerTime != null) ? ai.timerTime : (mActiveSeconds * 1000);
+        var ai = activityInfo();
+        mSavedSummaryDistM = (ai != null && ai.elapsedDistance != null) ? (ai.elapsedDistance as Float) : 0.0f;
+        mSavedSummaryTimerMs = (ai != null && ai.timerTime != null) ? (ai.timerTime as Number) : (mActiveSeconds * 1000);
+        var durSec = (mSavedSummaryTimerMs > 0) ? (mSavedSummaryTimerMs / 1000).toNumber() : mActiveSeconds;
+        if (ai != null && ai.averageSpeed != null && (ai.averageSpeed as Float) > 0.05f) {
+            mSavedSummaryAvgSpd = ai.averageSpeed as Float;
+        } else if (durSec > 0 && mSavedSummaryDistM > 0.0f) {
+            mSavedSummaryAvgSpd = mSavedSummaryDistM / durSec.toFloat();
+        } else {
+            mSavedSummaryAvgSpd = 0.0f;
+        }
         mSavedSummarySteps = stepTracker.totalSteps();
+        mSavedSummaryCalories = (ai != null && ai.calories != null) ? (ai.calories as Number) : 0;
         mSavedSummaryAvgHr = averageHeartRateValue();
-        mSavedSummaryTe = (ai != null && ai.trainingEffect != null) ? ai.trainingEffect : -1.0f;
+        mSavedSummaryMaxHr = maxHeartRateValue();
+        mSavedSummaryAscentM = (ai != null && ai.totalAscent != null) ? (ai.totalAscent as Number) : 0;
+        mSavedSummaryDescentM = (ai != null && ai.totalDescent != null) ? (ai.totalDescent as Number) : 0;
+        mSavedSummaryTe = (ai != null && ai.trainingEffect != null) ? (ai.trainingEffect as Float) : -1.0f;
 
         if (mFitStepsField != null) {
             try {
@@ -680,11 +736,41 @@ class WorkoutSession {
             }
             mSession = null;
         }
+
+        // Re-check post-save Firstbeat Training Effect and Recovery Time hours
+        var postAi = Activity.getActivityInfo();
+        if (mSavedSummaryTe < 0.0f && postAi != null && postAi.trainingEffect != null) {
+            mSavedSummaryTe = postAi.trainingEffect as Float;
+        }
+        mSavedSummaryRecHrs = -1;
+        try {
+            var ami = ActivityMonitor.getInfo();
+            if (ami != null && (ami has :timeToRecovery) && ami.timeToRecovery != null) {
+                mSavedSummaryRecHrs = ami.timeToRecovery as Number;
+            }
+        } catch (e) {
+        }
+
+        var loadRep = loadEngine.finalizeAndRecordWorkout(
+            Time.now().value(),
+            System.getClockTime().timeZoneOffset,
+            (mSavedSummaryTe >= 0.0f) ? mSavedSummaryTe : null,
+            durSec,
+            true
+        );
+        mSavedWorkoutLoad = loadRep[:workoutLoad] as Number;
+        mSavedAcuteLoad = loadRep[:acuteLoad] as Number;
+        mSavedChronicLoad = loadRep[:chronicLoad] as Number;
+        mSavedAcwr = loadRep[:acwr] as Float;
+        mSavedLoadStatus = loadRep[:status] as Number;
+        mSavedStrapPct = loadRep[:strapPct] as Number;
+
         mFitStepsField = null;
         mFitStrapHrField = null;
         mFitHrvField = null;
         mFitRespField = null;
         stepTracker.onPause();
+        mSummaryPage = SUMMARY_TOTALS;
         mPhase = PHASE_SAVED;
         WatchUi.requestUpdate();
     }
@@ -791,9 +877,21 @@ class WorkoutSession {
         return {
             :distM => mSavedSummaryDistM,
             :timerMs => mSavedSummaryTimerMs,
+            :avgSpd => mSavedSummaryAvgSpd,
             :steps => mSavedSummarySteps,
+            :calories => mSavedSummaryCalories,
             :avgHr => mSavedSummaryAvgHr,
-            :te => mSavedSummaryTe
+            :maxHr => mSavedSummaryMaxHr,
+            :ascentM => mSavedSummaryAscentM,
+            :descentM => mSavedSummaryDescentM,
+            :te => mSavedSummaryTe,
+            :recHrs => mSavedSummaryRecHrs,
+            :workoutLoad => mSavedWorkoutLoad,
+            :acuteLoad => mSavedAcuteLoad,
+            :chronicLoad => mSavedChronicLoad,
+            :acwr => mSavedAcwr,
+            :loadStatus => mSavedLoadStatus,
+            :strapPct => mSavedStrapPct
         };
     }
 }

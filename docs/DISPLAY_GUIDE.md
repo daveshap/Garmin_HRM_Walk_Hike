@@ -80,3 +80,14 @@ Across all **8 active workout pages** (shared identically across both **Walk** a
 - **Lower `─── VS FLAT ───` Center-Zero Bipolar Deviation Stack (`HR`, `BR`, `HRV`):** Compares your live climb/effort state against a self-calibrating personal **Flat-Cruise Baseline** (marked by a continuous vertical white centerline datum across all three `190 px` bars, with zero back-bleed across `0`):
   - **`+` deviations (`HR +32`, `BR +10`, `HRV +12%`)** strictly extend **rightward** from the center white datum (`0` renders cleanly at the white datum with no protruding bar).
   - **`-` deviations (`HRV -74%` sympathetic hill clamp, or downhill `-HR`)** strictly extend **leftward** from the center white datum, using disciplined avionics state coloring (mint nominal, gold elevated, coral high strain).
+
+---
+
+## Omnidirectional Touch Swiping & 4-Page After-Action Report (`PHASE_SAVED`)
+
+- **Omnidirectional Touch Swiping:** Both **vertical swipes (`SWIPE_UP` / `SWIPE_DOWN`)** and **horizontal swipes (`SWIPE_LEFT` / `SWIPE_RIGHT`)**—as well as walking-speed thumb drags (`>= 54 px` via `onDrag`) and physical `UP` / `DOWN` buttons—navigate seamlessly across all 8 workout pages (active or paused) and across all 4 After-Action Report pages.
+- **4-Page Swipable After-Action Report (post-save debrief with un-boxed avionics headers and sole `[ DONE ]` bottom action pill):**
+  1. **AAR Page 1 (`WALK SAVED` / `HIKE SAVED` — Workout Totals):** 4-quadrant oversized summary of **`DIST · MI`** (`KM`), **`TIME`**, **`PACE / MI`** (`KM`), and **`STEPS`**.
+  2. **AAR Page 2 (`LOAD RATIO` — Acute:Chronic Workload Ratio):** Giant **`1.14` `OPTIMAL`** (or `LOW` / `HIGH` / `OVER`) directly tethered above a horizontal **Sweet-Spot Corridor Gauge** with explicit **`0.8`** and **`1.3`** threshold markers, over standalone **`ACUTE · 7D`** and **`CHRONIC · AVG`** weekly load readouts (auto-backfilled up to 28 prior days from `UserProfile.getUserActivityHistory()` and `ActivityMonitor.getHistory()`).
+  3. **AAR Page 3 (`LOAD & RECOVERY` — Exercise Load, TE, Recovery & Calories):** 4-quadrant oversized summary of **`EXER LOAD`**, **`TRAIN EFFECT`**, **`RECOVERY`**, and **`CALORIES`**.
+  4. **AAR Page 4 (`CARDIO & CLIMB` — Heart Rate & Elevation Totals):** 4-quadrant oversized summary of **`AVG HR`**, **`MAX HR`**, **`ASCENT · FT`** (`M`), and **`DESCENT · FT`** (`M`).

@@ -99,3 +99,42 @@ GARMIN HRM WALK / HIKE — ENGINEERING & VALIDATION LOG (2026-12-16)
   around single-focal-point dead-center short-form viewing (`x = 540` foveal lock, zero left/right
   watch jumps, dead-center `"HRM DISCONNECTED"` master-warning opening hook, all 8 avionics pages
   including Page 7 Breathing/HRV and Page 8 Live Hill Impact, and dead-center finale lockup).
+
+
+4. REAL-WORLD WALK FEEDBACK UPGRADE: OMNIDIRECTIONAL TOUCH SWIPING & 3-PAGE AFTER-ACTION REPORT
+--------------------------------------------------------------------------------------------------------
+- User Feedback after Real-World Walk #1:
+  1. Make pages swipable via touch for easier in-walk navigation.
+  2. Expand the post-save After-Action Report with fuller totals, Exercise Load, and Acute:Chronic
+     Load Ratio (`ACWR`).
+
+- Omnidirectional Touch Swipe & Walking-Speed Drag Support (`WalkHikeDelegate.mc`):
+  - Root Cause of Swipe Friction on FR965:
+    * `onSwipe` previously swallowed `SWIPE_LEFT` and `SWIPE_RIGHT` as no-ops (despite the horizontal
+      8-dot top page indicator cueing horizontal swipes), while `onBack()` intercepted `SWIPE_RIGHT`
+      when paused/saved.
+    * Garmin FR965's built-in `SwipeEvent` requires `< 250 ms` and `>= 90 px` travel (`simulator.json`),
+      dropping slower walking-speed thumb drags (`260..800 ms` or `54..89 px`) that arrive via `onDrag`.
+  - Solution:
+    * Returned `false` from `onBack()` so physical `BACK/LAP` routes exclusively to `onKey(KEY_ESC)`
+      while touchscreen `SWIPE_RIGHT` routes cleanly to page navigation.
+    * Enabled both vertical (`SWIPE_UP` / `SWIPE_DOWN`) and horizontal (`SWIPE_LEFT` / `SWIPE_RIGHT`)
+      swipes, plus `onDrag` (`>= 54 px` immediate stroke trigger) and `onFlick`, unified under a
+      `280 ms` touch-only debounce (`mLastTouchTurnAtMs`) so fast flicks never double-step while
+      physical `UP`/`DOWN` button clicks remain zero-latency.
+
+- Exercise Load, 7d:28d Acute:Chronic Load Ratio (`LoadHistoryEngine.mc`) & 4-Page Swipable AAR:
+  - Added `LoadHistoryEngine.mc`: integrates 1-Hz Firstbeat/Banister exponential HR-Reserve + uphill
+    slope cost Exercise Load (anchored with native Firstbeat `Activity.Info.trainingEffect` when
+    available), persists a 35-day daily load table in `Application.Storage` (`"loadHistV1"`), and
+    automatically backfills unrecorded past days (`1..28d`) from `UserProfile.getUserActivityHistory()`
+    and `ActivityMonitor.getHistory()` so `LOAD RATIO` (`ACWR`) is populated on Day 1.
+  - Replaced the single-card saved screen with a 4-page touch-swipable After-Action Report (`PHASE_SAVED`,
+    using un-boxed avionics section headers and a single bottom `[ DONE ]` button after Blind Visual
+    Critic V13 flagged top-capsule button competition and shrunken `A / B` compound numbers on a 3-page
+    draft):
+    * Page 1 (`WALK SAVED` / `HIKE SAVED`): `DIST · MI`, `TIME`, `PACE / MI`, `STEPS`.
+    * Page 2 (`LOAD RATIO`): Giant `1.14 OPTIMAL` / `1.44 HIGH` directly tethered above a `0.8..1.3`
+      labeled emerald sweet-spot corridor gauge, over standalone `ACUTE · 7D` and `CHRONIC · AVG` loads.
+    * Page 3 (`LOAD & RECOVERY`): `EXER LOAD`, `TRAIN EFFECT`, `RECOVERY`, `CALORIES`.
+    * Page 4 (`CARDIO & CLIMB`): `AVG HR`, `MAX HR`, `ASCENT · FT`, `DESCENT · FT` (all muted-grey headers).

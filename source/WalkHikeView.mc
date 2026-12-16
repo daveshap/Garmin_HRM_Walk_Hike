@@ -102,7 +102,7 @@ class WalkHikeView extends WatchUi.View {
             return;
         }
         if (phase == WorkoutSession.PHASE_SAVED) {
-            drawSavedSummary(dc, isMetricDist);
+            drawSavedSummary(dc, isMetricDist, isMetricElev);
             return;
         }
 
@@ -1309,36 +1309,258 @@ class WalkHikeView extends WatchUi.View {
         );
     }
 
-    private function drawSavedSummary(dc as Graphics.Dc, isMetricDist as Boolean) as Void {
+    private function drawSavedSummary(dc as Graphics.Dc, isMetricDist as Boolean, isMetricElev as Boolean) as Void {
         var sum = mSession.savedSummary();
-        drawPill(dc, 62, 50, 330, 354, 32, Pal.CARD_BG, Pal.HRM_OK, 2);
+        var sp = mSession.summaryPage();
 
-        dc.setColor(Pal.HRM_OK, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 84, fB38, mSession.modeName() + " SAVED", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-
-        var distStr = Fmt.distance(sum[:distM] as Float, isMetricDist) + (isMetricDist ? " km" : " mi");
-        var timeStr = Fmt.timerHMS(sum[:timerMs] as Number);
-        var stepsStr = Fmt.thousands(sum[:steps] as Number) + " steps";
-        var avgHr = sum[:avgHr] as Number;
-        var te = sum[:te] as Float;
-
-        dc.setColor(Pal.MINT, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 148, fB56, distStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-
-        dc.setColor(Pal.GOLD, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 212, fB56, timeStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-
-        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 268, fB38, stepsStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-
-        var hrTe = (avgHr > 0) ? ("AVG " + avgHr.format("%d") + " BPM") : "AVG -- BPM";
-        if (te >= 0.0f) {
-            hrTe += " · TE " + te.format("%.1f");
+        // 1. Top 4-Page Carousel Indicator Dots (y = 18)
+        for (var i = 0; i < WorkoutSession.SUMMARY_PAGE_COUNT; i++) {
+            var dx = CX + Fmt.round((i.toFloat() - 1.5f) * 16.0f);
+            if (i == sp) {
+                dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+                dc.fillCircle(dx, 18, 4);
+            } else {
+                dc.setColor(0x525E74, Graphics.COLOR_TRANSPARENT);
+                dc.fillCircle(dx, 18, 2);
+            }
         }
-        dc.setColor(Pal.DIM, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 318, fB28, hrTe, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // 2. Clean Un-Boxed Avionics Page Header (y = 46, subtle rule at y = 68 — never a capsule competing with DONE!)
+        var titleTxt = mSession.modeName() + " SAVED";
+        var titleCol = Pal.HRM_OK;
+        if (sp == WorkoutSession.SUMMARY_LOAD_RATIO) {
+            titleTxt = "LOAD RATIO";
+            titleCol = Pal.SKY;
+        } else if (sp == WorkoutSession.SUMMARY_LOAD_RECOVERY) {
+            titleTxt = "LOAD & RECOVERY";
+            titleCol = Pal.SKY;
+        } else if (sp == WorkoutSession.SUMMARY_CARDIO_ELEV) {
+            titleTxt = "CARDIO & CLIMB";
+            titleCol = Pal.SKY;
+        }
+        dc.setColor(titleCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(CX, 46, fB28, titleTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        drawHDivider(dc, 68, 136);
+
+        // 3. Oversized Telemetry Body (y = 84..352)
+        if (sp == WorkoutSession.SUMMARY_TOTALS) {
+            drawSavedPageTotals(dc, sum, isMetricDist);
+        } else if (sp == WorkoutSession.SUMMARY_LOAD_RATIO) {
+            drawSavedPageLoadRatio(dc, sum);
+        } else if (sp == WorkoutSession.SUMMARY_LOAD_RECOVERY) {
+            drawSavedPageLoadAndRecovery(dc, sum);
+        } else {
+            drawSavedPageCardioAndClimb(dc, sum, isMetricElev);
+        }
+
+        // 4. Sole Bordered Interactive Control: Bottom [ DONE ] Pill (y = 376..420)
+        drawPill(dc, CX - 84, 376, 168, 44, 22, 0x102A45, Pal.SKY, 2);
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(CX, 398, fB28, "DONE", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // Shared 4-quadrant oversized summary renderer (every header in canonical Pal.SUBTLE muted grey)
+    private function drawSavedFourQuadrants(
+        dc as Graphics.Dc,
+        tlHdr as String, tlVal as String, tlCol as Number,
+        trHdr as String, trVal as String, trCol as Number,
+        blHdr as String, blVal as String, blCol as Number,
+        brHdr as String, brVal as String, brCol as Number
+    ) as Void {
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 92, fB24, tlHdr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var f1 = fitSplitFont(dc, tlVal, 150);
+        dc.setColor(tlCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 148, f1, tlVal, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX, 86, CX, 194);
+        dc.setPenWidth(1);
 
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 368, fR23, "TAP OR START FOR LOBBY", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(322, 92, fB24, trHdr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var f2 = fitSplitFont(dc, trVal, 150);
+        dc.setColor(trCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 148, f2, trVal, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        drawHDivider(dc, 208, 178);
+
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX, 220, CX, 342);
+        dc.setPenWidth(1);
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 236, fB24, blHdr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var f3 = fitSplitFont(dc, blVal, 150);
+        dc.setColor(blCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 296, f3, blVal, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 236, fB24, brHdr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var f4 = fitSplitFont(dc, brVal, 150);
+        dc.setColor(brCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 296, f4, brVal, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // AAR Page 1/4: Workout Totals (Distance, Time, Avg Pace, Activity Steps)
+    private function drawSavedPageTotals(dc as Graphics.Dc, sum as Dictionary, isMetricDist as Boolean) as Void {
+        drawSavedFourQuadrants(
+            dc,
+            isMetricDist ? "DIST · KM" : "DIST · MI",
+            Fmt.distance(sum[:distM] as Float, isMetricDist),
+            Pal.MINT,
+            "TIME",
+            Fmt.timerHMS(sum[:timerMs] as Number),
+            Pal.GOLD,
+            isMetricDist ? "PACE / KM" : "PACE / MI",
+            Fmt.pace(sum[:avgSpd] as Float, isMetricDist),
+            Pal.INK,
+            "STEPS",
+            Fmt.thousands(sum[:steps] as Number),
+            Pal.SKY
+        );
+    }
+
+    // AAR Page 2/4: Dedicated Acute : Chronic Load Ratio (ACWR) + Labeled 0.8..1.3 Gauge + Acute & Chronic Loads
+    private function drawSavedPageLoadRatio(dc as Graphics.Dc, sum as Dictionary) as Void {
+        var acute = sum[:acuteLoad] as Number;
+        var chronic = sum[:chronicLoad] as Number;
+        var acwr = sum[:acwr] as Float;
+        var status = sum[:loadStatus] as Number;
+
+        var ratioStr = acwr.format("%.2f");
+        var stTxt = LoadHistoryEngine.statusLabel(status);
+        var ratioCol = Pal.HRM_OK;
+        if (status == LoadHistoryEngine.STATUS_LOW) {
+            ratioCol = Pal.SKY;
+        } else if (status == LoadHistoryEngine.STATUS_HIGH) {
+            ratioCol = Pal.HRM_SEARCH;
+        } else if (status == LoadHistoryEngine.STATUS_OVERREACH) {
+            ratioCol = Pal.CORAL;
+        }
+
+        // Upper Hero: Giant Ratio ("1.14") + Semantic Zone Classification ("OPTIMAL" / "HIGH") directly tethered to gauge
+        var rW = dc.getTextWidthInPixels(ratioStr, fB76);
+        var sW = dc.getTextWidthInPixels(stTxt, fB28);
+        var gap = 16;
+        var startX = CX - ((rW + gap + sW) / 2).toNumber();
+
+        dc.setColor(ratioCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(startX, 118, fB76, ratioStr, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(startX + rW + gap, 124, fB28, stTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // Labeled ACWR Sweet-Spot Corridor Gauge (scale 0.0 .. 2.0, optimal 0.8 .. 1.3 labeled explicitly!)
+        var gx = 69;
+        var gw = 316;
+        var gy = 172;
+        var gh = 18;
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.fillRoundedRectangle(gx, gy, gw, gh, 8);
+
+        var optX0 = gx + Fmt.round(0.40f * gw.toFloat()); // 0.8
+        var optX1 = gx + Fmt.round(0.65f * gw.toFloat()); // 1.3
+        dc.setColor(0x114A30, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(optX0, gy, optX1 - optX0, gh);
+        dc.setColor(Pal.HRM_OK, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(optX0, gy - 3, 2, gh + 6);
+        dc.fillRectangle(optX1 - 1, gy - 3, 2, gh + 6);
+
+        // Explicit threshold scale markers ("0.8" and "1.3") so the corridor position is 100% self-explanatory
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(optX0, 210, fR23, "0.8", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(optX1, 210, fR23, "1.3", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var normPos = acwr / 2.0f;
+        if (normPos < 0.04f) { normPos = 0.04f; }
+        if (normPos > 0.96f) { normPos = 0.96f; }
+        var markerX = gx + Fmt.round(normPos * gw.toFloat());
+        dc.setColor(Pal.BG, Graphics.COLOR_TRANSPARENT);
+        dc.fillCircle(markerX, gy + 9, 10);
+        dc.setColor(ratioCol, Graphics.COLOR_TRANSPARENT);
+        dc.fillCircle(markerX, gy + 9, 8);
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.fillCircle(markerX, gy + 9, 3);
+
+        drawHDivider(dc, 234, 176);
+
+        // Lower 2-Up: Standalone Oversized Acute 7-Day Load vs. Chronic Weekly Baseline (neutral off-white ink!)
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX, 246, CX, 350);
+        dc.setPenWidth(1);
+
+        var acuteStr = acute.format("%d");
+        var chronicStr = chronic.format("%d");
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 258, fB24, "ACUTE · 7D", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 312, fB56, acuteStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 258, fB24, "CHRONIC · AVG", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 312, fB56, chronicStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // AAR Page 3/4: Workout Exercise Load, Aerobic Training Effect, Recovery Hours & Calories
+    private function drawSavedPageLoadAndRecovery(dc as Graphics.Dc, sum as Dictionary) as Void {
+        var wLoad = sum[:workoutLoad] as Number;
+        var te = sum[:te] as Float;
+        var recHrs = sum[:recHrs] as Number;
+        var kcal = sum[:calories] as Number;
+
+        var loadStr = wLoad.format("%d");
+        var teStr = (te >= 0.0f) ? te.format("%.1f") : "--";
+        var recStr = (recHrs >= 0) ? (recHrs.format("%d") + "h") : "--";
+        var kcalStr = (kcal > 0) ? Fmt.thousands(kcal) : "--";
+
+        drawSavedFourQuadrants(
+            dc,
+            "EXER LOAD",
+            loadStr,
+            Pal.INK,
+            "TRAIN EFFECT",
+            teStr,
+            (te >= 0.0f) ? Pal.MINT : Pal.SUBTLE,
+            "RECOVERY",
+            recStr,
+            (recHrs >= 0) ? Pal.SKY : Pal.SUBTLE,
+            "CALORIES",
+            kcalStr,
+            (kcal > 0) ? Pal.GOLD : Pal.SUBTLE
+        );
+    }
+
+    // AAR Page 4/4: Cardio & Vertical Totals (Avg HR, Max HR, Ascent, Descent — uniform muted-grey headers!)
+    private function drawSavedPageCardioAndClimb(dc as Graphics.Dc, sum as Dictionary, isMetricElev as Boolean) as Void {
+        var avgHr = sum[:avgHr] as Number;
+        var maxHr = sum[:maxHr] as Number;
+        var ascM = sum[:ascentM] as Number;
+        var descM = sum[:descentM] as Number;
+        var uElev = isMetricElev ? "M" : "FT";
+
+        var avgStr = (avgHr > 0) ? avgHr.format("%d") : "--";
+        var maxStr = (maxHr > 0) ? maxHr.format("%d") : "--";
+        var ascStr = Fmt.ascentValue(ascM, isMetricElev);
+        var descStr = Fmt.ascentValue(descM, isMetricElev);
+
+        drawSavedFourQuadrants(
+            dc,
+            "AVG HR",
+            avgStr,
+            (avgHr > 0) ? Pal.INK : Pal.SUBTLE,
+            "MAX HR",
+            maxStr,
+            (maxHr > 0) ? Pal.CORAL : Pal.SUBTLE,
+            "ASCENT · " + uElev,
+            ascStr,
+            Pal.MINT,
+            "DESCENT · " + uElev,
+            descStr,
+            Pal.SKY
+        );
     }
 }
