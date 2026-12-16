@@ -1,0 +1,101 @@
+========================================================================================================
+GARMIN HRM WALK / HIKE — ENGINEERING & VALIDATION LOG (2026-12-16)
+========================================================================================================
+
+1. REAL-TIME R-R HRV, RESPIRATION, DFA ALPHA-1 & UNIFIED HILL IMPACT ENGINE (`CardioRespEngine.mc`)
+--------------------------------------------------------------------------------------------------------
+- User Goal:
+  - Leverage the HRM 600's sub-millisecond (`1/1024 s` = `0.98 ms`) beat-to-beat R-R interval stream,
+    respiration telemetry, and barometric/GPS trail grade to add real-time breathing/HRV telemetry
+    and a unified "Hill & Effort Impact on HR / Breathing / HRV" view working identically across
+    both **Walk** (`SPORT_WALKING`) and **Hike** (`SPORT_HIKING`) modes.
+
+- Multi-Tier R-R & Respiration Architecture:
+  1. Direct ANT+ Device Type `120` (`4.06 Hz`, `HrmManager.forwardAntPayload` -> `CardioRespEngine.onAntHrPayload`):
+     - Decodes Bytes 4..5 (`Heart Beat Event Time`, `1/1024 s` uint16) and Byte 6 (`Heart Beat Count`),
+       handling 16-bit timer wraparound (`65535 -> 0`) and duplicate `4.06 Hz` repeats (`dCount == 0`).
+     - Decodes **Data Page 4** Bytes 2..3 (`Previous Heart Beat Event Time`) to recover both exact
+       consecutive R-R intervals across 2-beat RF intervals (`dCount == 2`).
+     - Decodes **Data Page 7** Byte 1 (`0..100%`) to surface live HRM 600 battery percentage
+       (`HRM 600 · 86%`) directly on the Pre-Start Lobby lock card.
+  2. Direct BLE GATT `0x2A37` (`CardioRespEngine.onBleHrPayload`):
+     - Parses Flag bit `0x10` variable-length `uint16` R-R interval arrays (`1/1024 s` -> `ms`) across
+       both 8-bit and 16-bit HR formats and optional Energy Expended offsets.
+  3. Native Garmin OS Tier 3 Bridge (`WorkoutSession.registerBeatIntervalListener`):
+     - Registers `Sensor.registerSensorDataListener` with `{:period => 1, :heartBeatIntervals => {:enabled => true}}`.
+     - Strictly quarantines incoming intervals whenever `!hrm.isConnected()` so pulse-smoothed wrist
+       optical HR intervals never corrupt chest-strap HRV or DFA alpha-1, and yields automatically
+       whenever direct ANT+/BLE R-R packets arrived within the last `2.5 s`.
+  4. Dual-Source Respiration Fusion + Locomotor-Respiratory Coupling:
+     - Combines `ActivityMonitor.getInfo().respirationRate` (Firstbeat breaths/min) with a real-time
+       R-R Respiratory Sinus Arrhythmia (`RSA`) zero-crossing cycle detector (`8..58 BR/min`) so
+       breathing telemetry keeps updating even on steep high-HR climbs where `ActivityMonitor`
+       occasionally returns `null`.
+     - Pairs live breathing rate against step cadence (`stepsPerBreathLabel()`) to display a
+       self-identifying locomotor-respiratory ratio (`4 STP/BR`, `3 STP/BR`, `2 STP/BR`, or `REST`).
+
+- Connect IQ VM Watchdog Optimization (Caught in Live FR965 Simulator Stress Run #1):
+  - Synthetic multi-minute batch seeding in the FR965 simulator tripped Garmin's VM bytecode-count
+    watchdog inside nested `rMSSD` and `DFA α1` loops.
+  - Refactored `CardioRespEngine.mc` for strict VM instruction efficiency (`~71.8 / 763.6 kB` total app RAM):
+    * Eliminated per-beat heap allocations (`median5InPlace()` uses pre-allocated 5-slot scratch array
+      for the `24%` ectopic dry-pad spike filter).
+    * Replaced per-beat looped `rMSSD` with an **`O(1)` sliding 18-pair squared-difference ring buffer**
+      (`0` inner loops per heartbeat).
+    * Replaced `O(N * numScales)` nested box detrending in `recomputeDfaAlpha1()` with an **`O(N)`
+      cumulative prefix-sum linear detrender** (`P1[k] = sum(y)`, `P2[k] = sum(y^2)`, `Pk[k] = sum(k*y)`),
+      evaluating every forward and reverse box `[a, a+n)` across `n in [4, 6, 8, 10, 12, 16]` in `O(1)`.
+
+
+2. EIGHT-PAGE AVIONICS EXPANSION & BLIND VISUAL AUDITS (`V8 -> V9 -> V10`)
+--------------------------------------------------------------------------------------------------------
+- Added **Page 7 (`PAGE_RESP_HRV`)** and **Page 8 (`PAGE_HILL_IMPACT`)** for both Walk and Hike modes
+  (with symmetric 8-dot top page indicator and `.FIT` developer record graphs for `HRV rMSSD` and
+  `Breathing Rate`):
+  - **Page 7 (`PAGE_RESP_HRV`):** `134 px` Breathing Rate + steel-blue non-alarm `[ 3 STP/BR ]`
+    coupling pill above `BR / MIN`, with lower 2-up `HRV · MS` (`rMSSD`) and `AEROBIC · α1` (`DFA α1`:
+    green `>= 0.75`, amber `0.50..0.74`, coral `< 0.50`). On strap disconnect, preserves all field
+    labels (`-- STP/BR`, `BR / MIN`, `HRV · MS`, `AEROBIC · α1`) and blanks values cleanly to `--`
+    under the single top `[↻ NO STRAP]` alert pill (zero duplicate red status banners).
+  - **Page 8 (`PAGE_HILL_IMPACT`):** Upper 2-up `GRADE` (`+15%`, `0%`, `-9%`) and Minetti (2002)
+    `HILL COST` (`2.5x`, `1.0x`, `0.7x`), above a `─── VS FLAT ───` section divider and three full-span
+    `190 px` **center-zero bipolar deviation bars (`HR`, `BR`, `HRV`)** anchored to a shared vertical
+    white Flat-Cruise Datum (`x = 203`):
+    * Blind Visual Critic V8 flagged three UX flaws on the initial Page 7/8 draft: (1) bare `[ 3:1 ]`
+      lacked a unit tag, (2) plotting `HRV -62%` rightward past the baseline tick while plotting `+10%`
+      leftward contradicted the signed numeric delta, and (3) `174 px` tracks left a dead black gap
+      before right-aligned numbers and used pastel lavender/blue on flat cruise.
+    * Blind Visual Critic V9 verified the center-zero bipolar refactor and caught four final refinements:
+      (1) `3:1 STP` collided with rhythmic-breathing `inhale:exhale` notation and its solid coral fill
+      resembled a fault alert -> switched to unambiguous `[ 3 STP/BR ]` inside a steel-blue instrument pill;
+      (2) Page 7 disconnected state replaced `BR / MIN` with `STRAP NEEDED`, erasing the hero field's
+      label and duplicating `[↻ NO STRAP]` -> preserved `BR / MIN` + `-- STP/BR` labels cleanly;
+      (3) near-zero bars on Page 8 (`HR 0`, `BR +1`) bled green pixels to the left of the white center
+      zero tick -> eliminated the double-sided near-zero marker, squared inner zero-datum butt-joins,
+      and formatted `0` cleanly without `+0`;
+      (4) added the inline `─── VS FLAT ───` baseline divider so the reference datum is self-explanatory
+      on both `0%` flat walks and `+15%` mountain climbs.
+    * Blind Visual Critic V10 verified the zero-bleed fix and caught two final polish items:
+      (1) placing `BR / MIN` directly underneath `[ 3 STP/BR ]` visually attached `BR / MIN` to the
+      right-hand coupling pill while leaving `37` / `--` unlabeled on the left -> gave both columns
+      explicit dedicated top headers (`BR / MIN` directly over giant `112 px` `37`, and `RHYTHM`
+      directly over `[ 3 STP/BR ]`), plus `WATCH 50%` on Lobby;
+      (2) unified the 3-row Page 8 full-scale spans (`+/-45 BPM`, `+/-24 BR/min`, `+/-90% HRV`) and
+      locked `Mint / Gold / Coral` severity thresholds directly to normalized bar deflection
+      (`<33%` Mint, `33..64%` Gold, `>=65%` Coral) so coral-red bars (`HR +32` = `71%`, `HRV -72%` = `80%`)
+      always deflect proportionally further than amber-gold bars (`BR +12` = `50%`).
+    * Blind Visual Critic V11 verified Page 8 (`v8_scene4` & `v8_scene5` PASS) and caught that the
+      boxed `[ 3 STP/BR ]` pill on Page 7 shifted horizontally on disconnect (`--` vs `37`) and mimicked
+      an interactive button rather than oversized telemetry -> promoted Page 7 to a fixed-column
+      4-quadrant crosshair (`BR / MIN` `37` | `STEPS / BR` `2.8` in `96 px` sky-blue over `HRV · MS` `9` |
+      `AEROBIC · α1` `0.50` in `76 px`, with identical `--` placeholders across all 4 quadrants on drop).
+
+
+3. `1:1` 60-FPS LAUNCH TRAILER (`promo/WalkHike_HRM_Launch_1x1.mp4`) — OPAQUE SWIPE FIX & ZERO-SACCADE CENTER LOCK
+--------------------------------------------------------------------------------------------------------
+- Fixed vertical page-scroll transparency bug (Pillow masked `paste()` was copying `alpha = 0` from the
+  scrolling body buffer onto the AMOLED dial; switched to `alpha_composite` over opaque `#000000`).
+- Reorganized the entire `38.00s` `1080 × 1080` `60 fps` launch trailer (`render_launch_video_v5.py`)
+  around single-focal-point dead-center short-form viewing (`x = 540` foveal lock, zero left/right
+  watch jumps, dead-center `"HRM DISCONNECTED"` master-warning opening hook, all 8 avionics pages
+  including Page 7 Breathing/HRV and Page 8 Live Hill Impact, and dead-center finale lockup).

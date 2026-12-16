@@ -31,16 +31,21 @@ class WorkoutSession {
     public static const PAGE_ALTITUDE = 3;       // Page 4: Elevation Trend (integrated current alt) + Ascent/Descent
     public static const PAGE_VECTOR = 4;         // Page 5: Avionics Compass Tape/Heading + Giant Pace
     public static const PAGE_CLOCK_SUNSET = 5;   // Page 6: Giant Clock + Day/Date + Sunset Countdown
-    public static const PAGE_COUNT = 6;
+    public static const PAGE_RESP_HRV = 6;       // Page 7: Live Respiration, Steps:Breath & Beat-to-Beat HRV / DFA a1
+    public static const PAGE_HILL_IMPACT = 7;    // Page 8: Unified Hill & Effort Impact (Grade/Cost + HR/BR/HRV Surge)
+    public static const PAGE_COUNT = 8;
 
     private const FIT_FIELD_STEPS_ID = 0;
     private const FIT_FIELD_STRAP_HR_ID = 1;
+    private const FIT_FIELD_HRV_ID = 2;
+    private const FIT_FIELD_RESP_ID = 3;
 
     public var hrm as HrmManager;
     public var zones as ZoneTracker;
     public var hrSeries as FullSeriesBuffer;
     public var elevSeries as FullSeriesBuffer;
     public var stepTracker as StepSegmentTracker;
+    public var cardio as CardioRespEngine;
 
     private var mUiTimer as Timer.Timer;
     private var mMode as Number = MODE_WALK;
@@ -54,6 +59,9 @@ class WorkoutSession {
     private var mSession as ActivityRecording.Session? = null;
     private var mFitStepsField as FitContributor.Field? = null;
     private var mFitStrapHrField as FitContributor.Field? = null;
+    private var mFitHrvField as FitContributor.Field? = null;
+    private var mFitRespField as FitContributor.Field? = null;
+    private var mHighRateListenerActive as Boolean = false;
 
     // Live GPS & Location state
     private var mGpsQuality as Position.Quality = Position.QUALITY_NOT_AVAILABLE;
@@ -85,6 +93,8 @@ class WorkoutSession {
         hrSeries = new FullSeriesBuffer();
         elevSeries = new FullSeriesBuffer();
         stepTracker = new StepSegmentTracker();
+        cardio = new CardioRespEngine();
+        hrm.attachCardioEngine(cardio);
         mUiTimer = new Timer.Timer();
 
         loadPreferences();
@@ -113,6 +123,7 @@ class WorkoutSession {
             Sensor.enableSensorEvents(method(:onSensorEvent));
         } catch (e) {
         }
+        registerBeatIntervalListener();
         try {
             Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPositionEvent));
         } catch (e) {
@@ -133,11 +144,50 @@ class WorkoutSession {
             Sensor.enableSensorEvents(null);
         } catch (e) {
         }
+        unregisterBeatIntervalListener();
         try {
             Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPositionEvent));
         } catch (e) {
         }
         hrm.stopListening();
+    }
+
+    private function registerBeatIntervalListener() as Void {
+        if (mHighRateListenerActive || !(Sensor has :registerSensorDataListener)) {
+            return;
+        }
+        try {
+            Sensor.registerSensorDataListener(method(:onHighRateSensorData), {
+                :period => 1,
+                :heartBeatIntervals => { :enabled => true }
+            });
+            mHighRateListenerActive = true;
+        } catch (e) {
+            mHighRateListenerActive = false;
+        }
+    }
+
+    private function unregisterBeatIntervalListener() as Void {
+        if (!mHighRateListenerActive || !(Sensor has :unregisterSensorDataListener)) {
+            return;
+        }
+        try {
+            Sensor.unregisterSensorDataListener();
+        } catch (e) {
+        }
+        mHighRateListenerActive = false;
+    }
+
+    public function onHighRateSensorData(data as Sensor.SensorData) as Void {
+        if ((data has :heartRateData) && data.heartRateData != null) {
+            var hrData = data.heartRateData as Sensor.HeartRateData;
+            if ((hrData has :heartBeatIntervals) && hrData.heartBeatIntervals != null) {
+                var bbi = hrData.heartBeatIntervals;
+                if (bbi.size() > 0) {
+                    cardio.onSystemRrIntervals(bbi, hrm.isConnected(), System.getTimer());
+                }
+            }
+        }
     }
 
     public function onSensorEvent(info as Sensor.Info) as Void {
@@ -198,12 +248,32 @@ class WorkoutSession {
             mArmWristStartAtMs = null;
         }
 
+        var effHr = effectiveHeartRate();
+        var sysResp = readRawRespirationBrpm();
+        var cadSpm = (ai != null && ai.currentCadence != null) ? ai.currentCadence : null;
+        var curDistM = (ai != null) ? ai.elapsedDistance : null;
+        var curAltM = (ai != null) ? ai.altitude : null;
+        var curSpdMps = (ai != null) ? ai.currentSpeed : null;
+
+        cardio.onSecondTick(
+            nowMs,
+            mPhase == PHASE_LOBBY,
+            mPhase == PHASE_ACTIVE,
+            hrm.isConnected(),
+            effHr,
+            sysResp,
+            cadSpm,
+            curDistM,
+            curAltM,
+            curSpdMps
+        );
+
         if (mPhase == PHASE_ACTIVE) {
             mActiveSeconds += 1;
-            var hr = effectiveHeartRate();
+            var hr = effHr;
             var rawSteps = readRawDailySteps();
-            var distM = (ai != null) ? ai.elapsedDistance : null;
-            var altM = (ai != null) ? ai.altitude : null;
+            var distM = curDistM;
+            var altM = curAltM;
 
             var deltaDistM = stepTracker.onActiveTick(rawSteps, distM, altM, mActiveSeconds);
             zones.recordTick(hr, 1, deltaDistM);
@@ -232,6 +302,20 @@ class WorkoutSession {
                 } catch (e) {
                 }
             }
+            var liveHrv = cardio.hrvRmssd();
+            if (mFitHrvField != null && liveHrv != null) {
+                try {
+                    mFitHrvField.setData(liveHrv);
+                } catch (e) {
+                }
+            }
+            var liveBr = cardio.breathingRateBrpm();
+            if (mFitRespField != null && liveBr != null) {
+                try {
+                    mFitRespField.setData(liveBr);
+                } catch (e) {
+                }
+            }
         }
 
         refreshSolarIfNeeded();
@@ -243,6 +327,17 @@ class WorkoutSession {
             var ami = ActivityMonitor.getInfo();
             if (ami != null && ami.steps != null) {
                 return ami.steps;
+            }
+        } catch (e) {
+        }
+        return null;
+    }
+
+    private function readRawRespirationBrpm() as Number? {
+        try {
+            var ami = ActivityMonitor.getInfo();
+            if (ami != null && (ami has :respirationRate) && ami.respirationRate != null) {
+                return ami.respirationRate;
             }
         } catch (e) {
         }
@@ -380,6 +475,8 @@ class WorkoutSession {
         hrSeries.reset();
         elevSeries.reset();
         stepTracker.reset();
+        var zThresh = zones.thresholds();
+        cardio.resetForNewWorkout(zThresh[0], zThresh[5]);
         mActiveSeconds = 0;
         mAvgHrSum = 0;
         mAvgHrCount = 0;
@@ -429,6 +526,8 @@ class WorkoutSession {
     private function setupFitFields(session as ActivityRecording.Session) as Void {
         mFitStepsField = null;
         mFitStrapHrField = null;
+        mFitHrvField = null;
+        mFitRespField = null;
         if (!(Toybox has :FitContributor)) {
             return;
         }
@@ -457,6 +556,32 @@ class WorkoutSession {
             );
         } catch (e) {
             mFitStrapHrField = null;
+        }
+        try {
+            mFitHrvField = session.createField(
+                WatchUi.loadResource(Rez.Strings.FitHrvLabel) as String,
+                FIT_FIELD_HRV_ID,
+                FitContributor.DATA_TYPE_UINT16,
+                {
+                    :mesgType => FitContributor.MESG_TYPE_RECORD,
+                    :units => WatchUi.loadResource(Rez.Strings.FitHrvUnits) as String
+                }
+            );
+        } catch (e) {
+            mFitHrvField = null;
+        }
+        try {
+            mFitRespField = session.createField(
+                WatchUi.loadResource(Rez.Strings.FitRespLabel) as String,
+                FIT_FIELD_RESP_ID,
+                FitContributor.DATA_TYPE_UINT8,
+                {
+                    :mesgType => FitContributor.MESG_TYPE_RECORD,
+                    :units => WatchUi.loadResource(Rez.Strings.FitRespUnits) as String
+                }
+            );
+        } catch (e) {
+            mFitRespField = null;
         }
     }
 
@@ -557,6 +682,8 @@ class WorkoutSession {
         }
         mFitStepsField = null;
         mFitStrapHrField = null;
+        mFitHrvField = null;
+        mFitRespField = null;
         stepTracker.onPause();
         mPhase = PHASE_SAVED;
         WatchUi.requestUpdate();
@@ -575,6 +702,8 @@ class WorkoutSession {
         }
         mFitStepsField = null;
         mFitStrapHrField = null;
+        mFitHrvField = null;
+        mFitRespField = null;
         returnToLobby();
     }
 

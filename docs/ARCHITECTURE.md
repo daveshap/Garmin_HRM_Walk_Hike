@@ -4,7 +4,7 @@
 
 **Walk / Hike HRM** (`Garmin_HRM_Walk_Hike`) is a personal **Forerunner 965 (`fr965`)** workout application (`type="watch-app"`, `454 × 454` AMOLED) built to solve two operational needs:
 1. **Unmistakable, packet-verified external Garmin HRM 600 connection visibility and one-tap in-activity reconnection** without pausing or exiting the workout—while preserving full native Firstbeat `.FIT` recording.
-2. **Six big-readout, strictly deduplicated "fighter-pilot avionics" pages** readable in a split-second glance while moving on trails.
+2. **Eight big-readout, strictly deduplicated "fighter-pilot avionics" pages** readable in a split-second glance while moving on trails or neighborhood hills across both **Walk** and **Hike** modes.
 
 It inherits and extends the runtime discipline established in `SkyRingGarmin`:
 - Pure-black (`#000000`) AMOLED canvas with bright warm off-white labels (`#F1EBDF`, `#E2DDD4`, `#ABA59C`, never dark grey).
@@ -20,7 +20,8 @@ It inherits and extends the runtime discipline established in `SkyRingGarmin`:
 | File | Responsibility |
 | --- | --- |
 | `source/WalkHikeApp.mc` | `Application.AppBase` entry point; owns `WorkoutSession` lifecycle (`startAppServices` / `stopAppServices`). |
-| `source/WorkoutSession.mc` | Unified `ActivityRecording` session manager (`SPORT_WALKING` vs. `SPORT_HIKING`), 6-page cycle state (`PAGE_COUNT = 6`), 1-Hz timer loop, GPS `Position` listener, `Sensor` HR fallback, minute-cached solar calculations, lap state, and `FitContributor` developer fields (`activity_steps`, `strap_bpm`). |
+| `source/WorkoutSession.mc` | Unified `ActivityRecording` session manager (`SPORT_WALKING` vs. `SPORT_HIKING`), 8-page cycle state (`PAGE_COUNT = 8`), 1-Hz timer loop, `Sensor.registerSensorDataListener` (`:heartBeatIntervals`) bridge, GPS `Position` listener, `Sensor` HR fallback, minute-cached solar calculations, lap state, and `FitContributor` developer fields (`activity_steps`, `strap_bpm`, `hrv_rmssd`, `resp_brpm`). |
+| `source/CardioRespEngine.mc` | Zero-allocation `O(1)` beat-to-beat R-R HRV (`rMSSD`), `O(N)` prefix-sum closed-form `DFA α1` aerobic threshold engine, ANT+ Device Type `120` (Pages `0`/`4`/`7`) & BLE `0x2A37` `1/1024 s` R-R + strap battery % parsers, dual-source RSA + Firstbeat respiration fusion, `Steps:Breath` coupling, smoothed trail grade `%`, Minetti (2002) metabolic slope cost multiplier, and self-calibrating flat-cruise baseline comparison for unified Hill & Effort Impact. |
 | `source/HrmManager.mc` | 3-tier external HRM radio verifier: Tier 1 Direct ANT+ Device Type `120` (`4.06 Hz`), Tier 2 Active Connected BLE GATT `0x180D`/`0x2A37` (`1.0 Hz`), and Tier 3 Duty-Cycled Duplicate-Clearing Passive BLE Beacon Verifier (`SCAN_STATE_OFF → SCAN_STATE_SCANNING` every 3s, `22s` multi-pulse watchdog vs `6.5s` active watchdog), ordinary single-beep + vibration alerts with 30s cooldowns, and interactive `reconnectNow()`. |
 | `source/FullSeriesBuffer.mc` | `O(1)` 180-slot full-activity (`0:00` to `now`) time-series buffer using exact in-place pairwise decimation (`1s → 2s → 4s → ...`) so every committed bucket has identical width `stepSeconds` and start-of-hike history is never lost. |
 | `source/ZoneTracker.mc` | Reads and validates personal 5-zone HR thresholds from `UserProfile.getHeartRateZones(HR_ZONE_SPORT_GENERIC)`; accumulates cumulative active time and distance per zone (`Z1..Z5`). |
@@ -32,7 +33,7 @@ It inherits and extends the runtime discipline established in `SkyRingGarmin`:
 | `resources/fonts/` | `icons24.fnt` + `icons24.png` 8-bit grayscale icon atlas (`26 × 26` px). |
 | `tools/gen_icons.py` | Pure Python + Pillow `16x` supersampled box-filter grayscale BMFont generator. |
 | `tools/check_walk_hike.js` | Host-side static `String.equals()` & 32-bit timer-sentinel audit, compiled `.mbc` 4-level AA verification, and 8-hour (`28,800s`) `FullSeriesBuffer` invariant test. |
-| `tests/` | 14 native Monkey C `(:test)` unit tests executed in the FR965 simulator VM (`monkeydo ... fr965 /t`). |
+| `tests/` | 18 native Monkey C `(:test)` unit tests executed in the FR965 simulator VM (`monkeydo ... fr965 /t`). |
 
 ---
 

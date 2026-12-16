@@ -22,7 +22,7 @@ function formattingAndMonotonicTimerGuardsHold(logger as Test.Logger) as Boolean
     // Null sentinel
     Test.assertEqual(Fmt.elapsedMs(-800000000, null), -1);
 
-    // 6-page avionics formatters (heading, clock split, date, page count)
+    // 8-page avionics formatters (heading, clock split, date, page count)
     Test.assert(Fmt.headingDeg(null) == null);
     Test.assertEqual(Fmt.headingDeg(5.550147f), 318);
     Test.assertEqual(Fmt.headingCardinal(318).equals("NW"), true);
@@ -32,7 +32,7 @@ function formattingAndMonotonicTimerGuardsHold(logger as Test.Logger) as Boolean
     Test.assertEqual(Fmt.clockMain(928, true).equals("15:28"), true);
     Test.assertEqual(Fmt.clockAmPm(928, true).equals(""), true);
     Test.assertEqual(Fmt.shortDateUpper(3, 12, 15).equals("TUE · DEC 15"), true);
-    Test.assertEqual(WorkoutSession.PAGE_COUNT, 6);
+    Test.assertEqual(WorkoutSession.PAGE_COUNT, 8);
     return true;
 }
 

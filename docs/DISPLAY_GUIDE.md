@@ -6,7 +6,7 @@ Every element on **Walk / Hike HRM** (`454 × 454` pure-black AMOLED) follows st
 
 ## 1. Persistent Top Annunciator Tiles (`[ STRAP ]` + `[ GPS ]`)
 
-Across all **6 active workout pages**, two independent status tiles sit symmetrically beneath the 6-dot page indicator (`y = 38..76`):
+Across all **8 active workout pages** (shared identically across both **Walk** and **Hike** modes), two independent status tiles sit symmetrically beneath the 8-dot page indicator (`y = 38..76`):
 
 | Tile & State | Visual Indicator | Meaning |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Across all **6 active workout pages**, two independent status tiles sit symmetri
 - **Top Status Header (`y <= 96` during workout; `y = 36..158` in Lobby):** Triggers **`reconnectNow()`** when searching or dropped—cycling Garmin's native OS `Sensor.SENSOR_HEARTRATE` stack + BLE `0x180D` + ANT+ `120` without pausing or exiting the workout. (When already green/connected during a hike, sleeve brushes on the top banner are ignored; use **Hold UP / MENU → Reconnect HRM Now** to force a hard cycle anytime.)
 - **Lobby `WALK | HIKE` Switcher (`y = 162..236`):** Tap left half for **WALK** (`Activity.SPORT_WALKING`) or right half for **HIKE** (`Activity.SPORT_HIKING`). Gives a crisp 35ms haptic tick and **stays in the Lobby** until you tap `START` or press the physical top-right `START` button.
 - **Lobby Bottom `START` Pill (`y = 312..428, x = 92..362`):** Starts recording (with a two-press confirmation guard if the HRM 600 is not yet connected).
-- **Swipe Up / Swipe Down:** Cycles seamlessly across **Pages 1 ↔ 2 ↔ 3 ↔ 4 ↔ 5 ↔ 6**.
+- **Swipe Up / Swipe Down:** Cycles seamlessly across **Pages 1 ↔ 2 ↔ 3 ↔ 4 ↔ 5 ↔ 6 ↔ 7 ↔ 8** (pressing **UP** on Page 1 jumps directly to Page 8 Hill Impact & Page 7 Breathing/HRV).
 
 ### Physical 5-Button Layout
 | FR965 Button | In Pre-Start Lobby | During Active Workout | While Paused |
@@ -67,3 +67,16 @@ Across all **6 active workout pages**, two independent status tiles sit symmetri
 ### Page 6 — Clock, Date & Sunrise/Sunset (`PAGE_CLOCK_SUNSET`)
 - **Date & Civil Clock:** Bold sky-blue **`TUE · DEC 15`** above optically centered `134 px` **`5:41`** + **`PM`** (or 24-hour `17:41`).
 - **Daylight Budget:** **`TO SUNSET`** (while sun is up) or **`TO SUNRISE`** (after sunset / pre-dawn) above giant `96 px` warm-gold countdown (`13h 39m`).
+
+### Page 7 — Live Respiration, Step-to-Breath Coupling & Beat-to-Beat R-R Engine (`PAGE_RESP_HRV`)
+- **Upper 2-Up Respiratory Pair (`96 px` Oversized Numerals):** **`BR / MIN`** (`37`) on the left beside **`STEPS / BR`** (`2.8` in sky-blue, or `REST` when stationary) on the right, fusing Garmin's Firstbeat `ActivityMonitor.Info.respirationRate` with real-time Respiratory Sinus Arrhythmia (RSA) extracted directly from the HRM 600's `1/1024 s` (`0.98 ms`) R-R interval stream.
+- **Lower 2-Up Split:**
+  - **`HRV · MS`**: Live rolling beat-to-beat `rMSSD` (`ms`) computed via an `O(1)` zero-allocation sliding difference buffer with `24%` median-of-5 dry-pad ectopic spike rejection.
+  - **`AEROBIC · α1`**: Real-time Detrended Fluctuation Analysis short-term scaling exponent (`DFA α1`, computed via an `O(N)` prefix-sum closed-form linear detrender across scales `4..16` beats)—colored emerald green (`>= 0.75` pure aerobic), amber (`0.50..0.74` heavy/threshold transition), or coral (`< 0.50` anaerobic burn).
+- **Honest Degraded State:** If the external HRM 600 disconnects, wrist optical HR pulse intervals are quarantined and all four strap-dependent quadrants drop cleanly to matching `--` placeholders beneath their permanent headers (`BR / MIN`, `STEPS / BR`, `HRV · MS`, `AEROBIC · α1`) and the top `[↻ NO STRAP]` alert pill.
+
+### Page 8 — Unified Hill & Effort Impact (`PAGE_HILL_IMPACT`, Walk & Hike)
+- **Upper 2-Up Header:** Live distance-anchored **`GRADE`** (`+15%`, `0%`, `-9%`) beside **`HILL COST`** (`2.5x`, `1.0x`, `0.7x`) evaluated from Minetti's (2002) 5th-degree metabolic walking slope polynomial $C_w(i) / C_w(0)$.
+- **Lower `─── VS FLAT ───` Center-Zero Bipolar Deviation Stack (`HR`, `BR`, `HRV`):** Compares your live climb/effort state against a self-calibrating personal **Flat-Cruise Baseline** (marked by a continuous vertical white centerline datum across all three `190 px` bars, with zero back-bleed across `0`):
+  - **`+` deviations (`HR +32`, `BR +10`, `HRV +12%`)** strictly extend **rightward** from the center white datum (`0` renders cleanly at the white datum with no protruding bar).
+  - **`-` deviations (`HRV -74%` sympathetic hill clamp, or downhill `-HR`)** strictly extend **leftward** from the center white datum, using disciplined avionics state coloring (mint nominal, gold elevated, coral high strain).

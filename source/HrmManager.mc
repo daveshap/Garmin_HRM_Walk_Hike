@@ -129,7 +129,9 @@ class HrmAntReceiver extends Ant.GenericChannel {
                     }
                 } catch (e) {
                 }
-                mOwner.onExternalHrPacket(bpm, "ANT+", learnedId, System.getTimer());
+                var nowMs = System.getTimer();
+                mOwner.forwardAntPayload(payload, nowMs);
+                mOwner.onExternalHrPacket(bpm, "ANT+", learnedId, nowMs);
             }
         } else if (msg.messageId == Ant.MSG_ID_CHANNEL_RESPONSE_EVENT) {
             if (payload.size() >= 2 && (payload[0] & 0xFF) == Ant.MSG_ID_RF_EVENT) {
@@ -208,6 +210,7 @@ class HrmManager {
 
     private var mAntReceiver as HrmAntReceiver? = null;
     private var mRunningDynamics as AntPlus.RunningDynamics? = null;
+    private var mCardioEngine as CardioRespEngine? = null;
     private var mSavedBleName as String? = null;
     private var mSavedAntId as Number = 0;
 
@@ -240,6 +243,16 @@ class HrmManager {
         loadSavedIdentity();
         initBle();
         initRunningDynamics();
+    }
+
+    public function attachCardioEngine(engine as CardioRespEngine?) as Void {
+        mCardioEngine = engine;
+    }
+
+    public function forwardAntPayload(payload as Array<Number>, nowMs as Number) as Void {
+        if (mCardioEngine != null) {
+            (mCardioEngine as CardioRespEngine).onAntHrPayload(payload, nowMs);
+        }
     }
 
     public static function parseBleHrPayload(bytes as ByteArray or Array<Number>) as Number {
@@ -888,8 +901,12 @@ class HrmManager {
         mSkinContact = parseBleSkinContact(value);
         var bpm = parseBleHrPayload(value);
         if (bpm > 0) {
+            var nowMs = System.getTimer();
             mBleGattPacketsThisConn += 1;
-            onExternalHrPacket(bpm, "BLE", 0, System.getTimer());
+            if (mCardioEngine != null) {
+                (mCardioEngine as CardioRespEngine).onBleHrPayload(value, nowMs);
+            }
+            onExternalHrPacket(bpm, "BLE", 0, nowMs);
         }
     }
 

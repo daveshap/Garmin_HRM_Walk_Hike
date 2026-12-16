@@ -18,6 +18,8 @@ import Toybox.WatchUi;
 //     + giant Ascent & Descent readouts (strict single-source deduplication)
 //   - Page 5 (Vector — Heading & Pace): Open HUD sliding compass tape + big Cardinal/Degrees + massive Pace
 //   - Page 6 (Clock & Sunset): Bold Day/Date + optically centered massive Clock + giant Sunset/Sunrise countdown
+//   - Page 7 (Respiration & R-R Engine): Massive Breathing Rate + Steps:Breath lock pill + live HRV (rMSSD) & DFA a1
+//   - Page 8 (Hill & Effort Impact — Walk & Hike): Live Grade % + Minetti Slope Cost x + unified HR / BR / HRV surge bars
 class WalkHikeView extends WatchUi.View {
     private const CX = 227;
 
@@ -118,8 +120,12 @@ class WalkHikeView extends WatchUi.View {
             drawPageAltitude(dc, isMetricElev);
         } else if (page == WorkoutSession.PAGE_VECTOR) {
             drawPageVector(dc, isMetricDist);
-        } else {
+        } else if (page == WorkoutSession.PAGE_CLOCK_SUNSET) {
             drawPageClockAndSunset(dc, is24Hour);
+        } else if (page == WorkoutSession.PAGE_RESP_HRV) {
+            drawPageRespAndHrv(dc);
+        } else {
+            drawPageHillImpact(dc);
         }
 
         if (mSession.isLapBannerActive()) {
@@ -204,7 +210,10 @@ class WalkHikeView extends WatchUi.View {
             borderCol = Pal.HRM_OK;
             bgCol = Pal.HRM_OK_BG;
             var proto = hrm.protocol();
-            titleStr = "HRM 600 · " + proto;
+            var sBat = mSession.cardio.strapBatteryPct();
+            titleStr = (sBat != null)
+                ? ("HRM 600 · " + sBat.format("%d") + "%")
+                : ("HRM 600 · " + proto);
             connectedBpm = hrm.strapBpm();
             if (!hrm.hasSkinContact()) {
                 subStr = "WET STRAP PADS";
@@ -303,7 +312,7 @@ class WalkHikeView extends WatchUi.View {
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(
             CX, 293, fR23,
-            Fmt.clock(localClockMins(), is24Hour) + "  ·  BAT " + batt.format("%d") + "%",
+            Fmt.clock(localClockMins(), is24Hour) + "  ·  WATCH " + batt.format("%d") + "%",
             Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
         );
 
@@ -344,10 +353,12 @@ class WalkHikeView extends WatchUi.View {
         var st = hrm.state();
         var pulseOn = Fmt.pulseSecondOn(nowMs);
 
-        // 6 Page indicator dots at y = 17
+        // 8 Page indicator dots centered symmetrically around CX = 227 at y = 17
         var curPage = mSession.page();
+        var midDot = (WorkoutSession.PAGE_COUNT - 1).toFloat() * 0.5f;
+        var dotStep = (WorkoutSession.PAGE_COUNT > 6) ? 12.0f : 14.0f;
         for (var p = 0; p < WorkoutSession.PAGE_COUNT; p++) {
-            var dx = CX + Fmt.round((p.toFloat() - 2.5f) * 14.0f);
+            var dx = CX + Fmt.round((p.toFloat() - midDot) * dotStep);
             dc.setColor((p == curPage) ? Pal.INK : 0x3E4656, Graphics.COLOR_TRANSPARENT);
             dc.fillCircle(dx, 17, (p == curPage) ? 4 : 2);
         }
@@ -1008,6 +1019,276 @@ class WalkHikeView extends WatchUi.View {
 
         dc.setColor(Pal.GOLD, Graphics.COLOR_TRANSPARENT);
         dc.drawText(CX, 344, fB96, sunVal, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // ------------------------------------------------------------------ Page 7: Respiration, Steps:Breath & R-R HRV / DFA a1
+
+    private function drawPageRespAndHrv(dc as Graphics.Dc) as Void {
+        var ce = mSession.cardio;
+        var strapOk = mSession.hrm.isConnected();
+        var br = ce.breathingRateBrpm();
+        var hasBr = (strapOk && br != null && (br as Number) > 0);
+
+        var brCol = Pal.SUBTLE;
+        if (hasBr) {
+            var bv = br as Number;
+            if (bv < 24) {
+                brCol = Pal.MINT;
+            } else if (bv <= 35) {
+                brCol = Pal.GOLD;
+            } else {
+                brCol = Pal.CORAL;
+            }
+        }
+
+        // 1. Symmetric 4-Quadrant Avionics Crosshair (Fixed x = 132 | x = 322 columns — zero horizontal shift!):
+        //    Upper Left:  "BR / MIN"   -> Giant 96px Breathing Rate ("37" or "--")
+        //    Upper Right: "STEPS / BR" -> Giant 96px Sky-Blue Coupling Ratio ("2.8", "REST", or "--")
+        var brStr = hasBr ? (br as Number).format("%d") : "--";
+        var brFont = hasBr ? fB96 : fB76;
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 98, fB24, "BR / MIN", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(hasBr ? brCol : Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 166, brFont, brStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX, 92, CX, 222);
+        dc.setPenWidth(1);
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 98, fB24, "STEPS / BR", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var coupleStr = "--";
+        var coupleCol = Pal.SUBTLE;
+        var coupleFont = fB76;
+        if (strapOk && hasBr) {
+            coupleStr = ce.stepsPerBreathLabel();
+            coupleCol = Pal.SKY;
+            coupleFont = (dc.getTextWidthInPixels(coupleStr, fB96) <= 152) ? fB96 : fB56;
+        } else if (strapOk) {
+            coupleStr = "SYNC";
+            coupleCol = Pal.SUBTLE;
+            coupleFont = fB56;
+        }
+        dc.setColor(coupleCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 166, coupleFont, coupleStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        drawHDivider(dc, 236, 182);
+
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX, 248, CX, 380);
+        dc.setPenWidth(1);
+
+        // 2. Lower Left: Beat-to-Beat HRV (rMSSD in ms, x = 132) — strict avionics state colors!
+        var rmssd = ce.hrvRmssd();
+        var hrvStr = (strapOk && rmssd != null) ? (rmssd as Number).format("%d") : "--";
+        var hrvCol = Pal.SUBTLE;
+        if (strapOk && rmssd != null) {
+            var rv = rmssd as Number;
+            hrvCol = (rv >= 24) ? Pal.MINT : ((rv >= 14) ? Pal.GOLD : Pal.CORAL);
+        }
+        var hrvFont = fitSplitFont(dc, hrvStr, 148);
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 268, fB24, "HRV · MS", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(hrvCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 330, hrvFont, hrvStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // 3. Lower Right: Real-Time Aerobic Threshold (DFA alpha-1, x = 322)
+        var a1 = ce.dfaAlpha1();
+        var a1Str = "--";
+        var a1Col = Pal.SUBTLE;
+        var a1Font = fB76;
+        if (strapOk) {
+            if (a1 != null) {
+                var av = a1 as Float;
+                a1Str = av.format("%.2f");
+                a1Col = (av >= 0.75f) ? Pal.HRM_OK : ((av >= 0.50f) ? Pal.HRM_SEARCH : Pal.CORAL);
+                a1Font = fitSplitFont(dc, a1Str, 148);
+            } else if (ce.cleanBeatCount() > 0) {
+                a1Str = "CAL";
+                a1Col = Pal.DIM;
+                a1Font = fB56;
+            }
+        }
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 268, fB24, "AEROBIC · α1", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.setColor(a1Col, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 330, a1Font, a1Str, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    // ------------------------------------------------------------------ Page 8: Unified Hill & Effort Impact (Walk & Hike)
+
+    private function drawPageHillImpact(dc as Graphics.Dc) as Void {
+        var ce = mSession.cardio;
+        var strapOk = mSession.hrm.isConnected();
+
+        // 1. Upper Split Header: Live Trail Grade (%) & Minetti Metabolic Hill Cost (x) (y = 84..176)
+        var gRound = ce.gradePercentRounded();
+        var gradeStr = "0%";
+        var gradeCol = Pal.DIM;
+        if (gRound != null) {
+            var gv = gRound as Number;
+            if (gv > 0) {
+                gradeStr = "+" + gv.format("%d") + "%";
+                gradeCol = (gv >= 10) ? Pal.CORAL : ((gv >= 3) ? Pal.GOLD : Pal.MINT);
+            } else if (gv < 0) {
+                gradeStr = gv.format("%d") + "%";
+                gradeCol = (gv <= -8) ? Pal.SKY : Pal.MINT;
+            } else {
+                gradeStr = "0%";
+                gradeCol = Pal.DIM;
+            }
+        } else {
+            gradeCol = Pal.SUBTLE;
+        }
+
+        var mult = ce.slopeMultiplier();
+        var costStr = mult.format("%.1f") + "x";
+        var costCol = (mult >= 2.2f) ? Pal.CORAL : ((mult >= 1.3f) ? Pal.GOLD : ((mult < 0.9f) ? Pal.SKY : Pal.MINT));
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 94, fB24, "GRADE", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var gFont = fitSplitFont(dc, gradeStr, 156);
+        dc.setColor(gradeCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(132, 140, gFont, gradeStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX, 90, CX, 170);
+        dc.setPenWidth(1);
+
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 94, fB24, "HILL COST", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        var cFont = fitSplitFont(dc, costStr, 156);
+        dc.setColor(costCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(322, 140, cFont, costStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // Concise Baseline Section Divider ("─── VS FLAT ───") clarifying the 3 center-zero delta bars
+        var refLbl = "VS FLAT";
+        var refHalf = (dc.getTextWidthInPixels(refLbl, fB24) / 2).toNumber() + 12;
+        dc.setPenWidth(2);
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.drawLine(CX - 180, 185, CX - refHalf, 185);
+        dc.drawLine(CX + refHalf, 185, CX + 180, 185);
+        dc.setPenWidth(1);
+        dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(CX, 185, fB24, refLbl, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // 2. Unified Center-Zero Bipolar Deviation Bars (HR, BR, HRV vs. Personal Flat-Cruise Datum):
+        //    - Center white line = your personal Flat-Cruise Baseline (0 delta).
+        //    - '+' deviations strictly extend RIGHT of the white datum; '-' strictly extend LEFT; 0 draws NO bar!
+        //    - Unified 1-to-1 deflection-to-color calibration across all 3 rows (<33% Mint, 33..64% Gold, >=65% Coral).
+        var dHr = ce.hrDeltaFromFlat();
+        var hrDev = (dHr != null) ? ce.hrSignedDeviation() : 0.0f;
+        var hrTxt = "--";
+        var hrCol = Pal.SUBTLE;
+        if (dHr != null) {
+            var hv = dHr as Number;
+            hrTxt = ((hv > 0) ? "+" : "") + hv.format("%d");
+            hrCol = strainColorForRatio(hrDev);
+        }
+        drawBipolarImpactRow(dc, 226, "HR", dHr, hrDev, hrCol, hrTxt);
+
+        var dBr = strapOk ? ce.brDeltaFromFlat() : null;
+        var brDev = (dBr != null) ? ce.brSignedDeviation() : 0.0f;
+        var brTxt = "--";
+        var brCol = Pal.SUBTLE;
+        if (dBr != null) {
+            var bv = dBr as Number;
+            brTxt = ((bv > 0) ? "+" : "") + bv.format("%d");
+            brCol = strainColorForRatio(brDev);
+        }
+        drawBipolarImpactRow(dc, 281, "BR", dBr, brDev, brCol, brTxt);
+
+        var dHrv = strapOk ? ce.hrvPctChangeFromFlat() : null;
+        var hrvDev = (dHrv != null) ? ce.hrvSignedDeviation() : 0.0f;
+        var hrvTxt = "--";
+        var hrvCol = Pal.SUBTLE;
+        if (dHrv != null) {
+            var rv = dHrv as Number;
+            hrvTxt = ((rv > 0) ? "+" : "") + rv.format("%d") + "%";
+            // Negative HRV change (-72%) represents sympathetic hill clamp strain (-hrvDev > 0)
+            hrvCol = strainColorForRatio(-hrvDev);
+        }
+        drawBipolarImpactRow(dc, 336, "HRV", dHrv, hrvDev, hrvCol, hrvTxt);
+    }
+
+    private function strainColorForRatio(strainRatio as Float) as Number {
+        if (strainRatio >= 0.65f) {
+            return Pal.CORAL;
+        }
+        if (strainRatio >= 0.33f) {
+            return Pal.GOLD;
+        }
+        return Pal.MINT;
+    }
+
+    private function drawBipolarImpactRow(
+        dc as Graphics.Dc,
+        ry as Number,
+        label as String,
+        deltaVal as Number?,
+        signedDev as Float,
+        barCol as Number,
+        deltaTxt as String
+    ) as Void {
+        // Full-span 190px track (x = 108..298, matching Page 3's x = 110..296 cohesive bar-to-number lockup!)
+        var barX = 108;
+        var barW = 190;
+        var midX = barX + (barW / 2).toNumber(); // x = 203 shared vertical Flat-Cruise Datum
+        var halfW = (barW / 2).toNumber();       // 95 px each direction
+        var rightEdgeX = 388;
+
+        // Left: Bold System Tag ("HR", "BR", "HRV")
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(74, ry, fB28, label, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        // Center: Full-Span 22px Rounded Track
+        dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
+        dc.fillRoundedRectangle(barX, ry - 11, barW, 22, 7);
+
+        // Strict One-Sided Directional Fill (ZERO corner-radius back-bleed across midX, ZERO bar on 0):
+        if (deltaVal != null && (deltaVal as Number) != 0) {
+            var dv = deltaVal as Number;
+            var magPx = Fmt.round(signedDev.abs() * (halfW - 3).toFloat());
+            if (magPx < 5) { magPx = 5; }
+            dc.setColor(barCol, Graphics.COLOR_TRANSPARENT);
+            if (dv > 0) {
+                if (magPx < 12) {
+                    dc.fillRectangle(midX + 2, ry - 11, magPx, 22);
+                } else {
+                    dc.fillRoundedRectangle(midX, ry - 11, magPx, 22, 6);
+                    dc.fillRectangle(midX, ry - 11, 6, 22);
+                }
+            } else {
+                if (magPx < 12) {
+                    dc.fillRectangle(midX - 1 - magPx, ry - 11, magPx, 22);
+                } else {
+                    dc.fillRoundedRectangle(midX - magPx, ry - 11, magPx, 22, 6);
+                    dc.fillRectangle(midX - 6, ry - 11, 6, 22);
+                }
+            }
+        }
+
+        // Crisp White Vertical Flat-Cruise Reference Datum at exact bar midpoint (x = 203)
+        dc.setColor(Pal.BG, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(midX - 2, ry - 14, 5, 28);
+        dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(midX - 1, ry - 14, 3, 28);
+
+        // Right: Signed Delta tightly coupled to the bar track (x = 308..388)
+        var dFont = fB38;
+        var tW = dc.getTextWidthInPixels(deltaTxt, dFont);
+        if (tW > 84) {
+            dFont = fB28;
+            tW = dc.getTextWidthInPixels(deltaTxt, dFont);
+        }
+        var valCol = deltaTxt.equals("--") ? Pal.SUBTLE : barCol;
+        dc.setColor(valCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(rightEdgeX - tW, ry, dFont, deltaTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     // ------------------------------------------------------------------ Overlays & Saved Summary
