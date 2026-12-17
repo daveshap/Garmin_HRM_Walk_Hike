@@ -1,159 +1,131 @@
 import Toybox.Lang;
-import Toybox.Math;
 import Toybox.Test;
 
 (:test)
-function antAndBleRrParsersDecode1024thSecondBeatsWraparoundAndPage4Recovery(logger as Test.Logger) as Boolean {
+function textbookRmssdRejectsSpikesPreservesHighVagalSwingsAndExpiresCleanly(logger as Test.Logger) as Boolean {
     var ce = new CardioRespEngine();
 
-    // 1. ANT+ Page 7 packet at beatCount=10, beatTime=65000 (0xFDE8), strap battery=86%
-    ce.onAntHrPayload([0x07, 86, 0xFF, 0xFF, 0xE8, 0xFD, 10, 74], 1000);
-    Test.assertEqual(ce.strapBatteryPct(), 86);
+    // 1. Wrist optical intervals MUST be strictly quarantined when strapConnected == false
+    ce.onSystemRrIntervals([800, 820, 790, 810, 800, 785], false, 1000);
     Test.assertEqual(ce.cleanBeatCount(), 0);
+    Test.assert(ce.hrvRmssd() == null);
 
-    // Duplicate 4.06 Hz broadcast with identical beatCount=10 MUST NOT add a beat
-    ce.onAntHrPayload([0x00, 0xFF, 0xFF, 0xFF, 0xE8, 0xFD, 10, 74], 1246);
-    Test.assertEqual(ce.cleanBeatCount(), 0);
-
-    // Next beat across 16-bit wraparound: 65000 + 819 (800 ms) = 65819 & 0xFFFF = 283 (0x011B), beatCount=11
-    ce.onAntHrPayload([0x00, 0xFF, 0xFF, 0xFF, 0x1B, 0x01, 11, 75], 1800);
-    Test.assertEqual(ce.cleanBeatCount(), 1);
-
-    // Page 4 dual-beat recovery (beatCount jumps 11 -> 13):
-    //   midBeat = 283 + 819 = 1102 (0x044E), curBeat = 1102 + 799 (780 ms) = 1901 (0x076D)
-    ce.onAntHrPayload([0x84, 0xFF, 0x4E, 0x04, 0x6D, 0x07, 13, 76], 3400);
-    Test.assertEqual(ce.cleanBeatCount(), 3);
-
-    // 2. BLE GATT 0x2A37 notification with 8-bit HR + 2 R-R intervals (flags = 0x16):
-    //   820/1024s = 801ms (0x0334), 840/1024s = 820ms (0x0348)
-    ce.onBleHrPayload([0x16, 75, 0x34, 0x03, 0x48, 0x03], 5000);
-    Test.assertEqual(ce.cleanBeatCount(), 5);
-
-    // 3. Ectopic dry-pad spike (e.g. 1550ms amidst ~800ms median) MUST be rejected!
-    ce.ingestRawRr(1550, 6000);
-    Test.assertEqual(ce.cleanBeatCount(), 5);
-
-    return true;
-}
-
-(:test)
-function rsaRespirationDfaAlpha1AndWristQuarantineBehaveAccurately(logger as Test.Logger) as Boolean {
-    var ce = new CardioRespEngine();
-
-    // Wrist OHR intervals MUST be quarantined when strapConnected == false
-    ce.onSystemRrIntervals([800, 810, 795, 805, 800, 790], false, 1000);
-    Test.assertEqual(ce.cleanBeatCount(), 0);
-
-    // Feed 60 beats (~45s) of realistic aerobic R-R stream with ~20 BR/min RSA modulation (4 beats/breath @ 80 bpm = 750ms)
-    // plus slow correlated drift so DFA alpha-1 > 0.75 (aerobic regime)
+    // 2. Feed 6 clean beats alternating by +/- 180 ms around 1000 ms (910, 1090, 910, 1090, 910, 1090):
+    //    - Within 24% of 1000 ms median (|90| <= 240), consecutive delta = 180 ms.
+    //    - Proves high-vagal resting beat swings (> 150 ms) are NOT artificially truncated
+    //      and exact textbook sqrt(mean(d^2)) == 180 ms is returned with zero IIR lag fudge!
     var tMs = 2000;
-    for (var i = 0; i < 60; i++) {
-        var slowDrift = (Math.sin(i.toFloat() * 0.14f) * 32.0f).toFloat();
-        var rsaWave = (Math.sin(i.toFloat() * 1.5708f) * 14.0f).toFloat(); // period = 4 beats * 750ms = 3000ms -> 20 BR/min
-        var rr = Fmt.round(750.0f + slowDrift + rsaWave);
+    for (var i = 0; i < 6; i++) {
+        var rr = (i % 2 == 0) ? 910 : 1090;
         tMs += rr;
         ce.ingestRawRr(rr, tMs);
     }
+    ce.onSecondTick(tMs, true, true, 60, 14, 0, null, 0.0f);
+    Test.assertEqual(ce.cleanBeatCount(), 6);
+    Test.assertEqual(ce.hrvRmssd(), 180);
 
-    // Activate tick with strap connected and cadence = 100 spm (sysResp = null to prove pure R-R RSA fallback!)
-    for (var s = 0; s < 6; s++) {
-        ce.onSecondTick(tMs + s * 1000, false, true, true, 80, null, 100, (s * 1.3f), 200.0f, 1.3f);
-    }
+    // 3. Single ectopic / dry-pad spike (1650 ms vs ~1000 ms median, > 24%) MUST be rejected
+    //    and MUST break consecutive-pair adjacency so non-adjacent beats are not differenced!
+    ce.ingestRawRr(1650, tMs + 1650);
+    Test.assertEqual(ce.cleanBeatCount(), 6);
 
-    var br = ce.breathingRateBrpm();
-    Test.assert(br != null);
-    Test.assertEqual((br as Number) >= 16 && (br as Number) <= 25, true);
-
-    var hrv = ce.hrvRmssd();
-    Test.assert(hrv != null);
-    Test.assertEqual((hrv as Number) >= 12 && (hrv as Number) <= 45, true);
-
-    var a1 = ce.dfaAlpha1();
-    Test.assert(a1 != null);
-    Test.assertEqual((a1 as Float) >= 0.70f, true);
-
-    // Steps-per-breath coupling at ~100 spm / ~20 brpm -> ~4.0..6.0 ("4.8", "5.0", etc.)
-    var coupleRatio = ce.stepsPerBreathRatio();
-    Test.assert(coupleRatio != null);
-    Test.assertEqual((coupleRatio as Float) >= 3.8f && (coupleRatio as Float) <= 6.3f, true);
-    var couple = ce.stepsPerBreathLabel();
-    Test.assertEqual(couple.equals("--") || couple.equals("REST"), false);
-
-    // If strap drops mid-hike, R-R / Breathing / DFA getters MUST suppress rather than leak stale/wrist values!
-    ce.onSecondTick(tMs + 10000, false, true, false, 82, 20, 100, 12.0f, 200.0f, 1.3f);
-    Test.assert(ce.breathingRateBrpm() == null);
+    // 4. Stale R-R stream (> 10,000 ms without new beats) MUST expire to null ("--")
+    ce.onSecondTick(tMs + 12000, true, true, 62, 14, 0, null, 0.0f);
     Test.assert(ce.hrvRmssd() == null);
-    Test.assert(ce.dfaAlpha1() == null);
 
     return true;
 }
 
 (:test)
-function hillImpactQuantifiesSlopeCostAndTriSystemSurgeForBothWalkAndHike(logger as Test.Logger) as Boolean {
+function respirationUsesPureNativeFirstbeatWithoutSyntheticRsaFallback(logger as Test.Logger) as Boolean {
     var ce = new CardioRespEngine();
-    ce.resetForNewWorkout(95, 185);
 
-    // Verify Minetti (2002) baseline & +15% slope cost math
-    var flatMult = CardioRespEngine.computeMinettiMultiplier(0.0f);
-    var hillMult = CardioRespEngine.computeMinettiMultiplier(0.15f);
-    Test.assertEqual((flatMult - 1.0f).abs() < 0.02f, true);
-    Test.assertEqual(hillMult >= 2.4f && hillMult <= 2.8f, true);
-
-    // 1. Cruise 20 seconds on flat ground (0% grade: 1.4 m/s, alt 300m, HR 108, BR 18, rMSSD ~36ms)
-    var nowMs = 10000;
+    // Feed rhythmic R-R beats with sysRespBrpm = null:
+    // MUST return null ("--"), NEVER a synthetic home-rolled RSA zero-crossing guess!
+    var tMs = 5000;
     for (var i = 0; i < 20; i++) {
-        var rrFlat = (i % 2 == 0) ? 574 : 538; // ~36 ms beat-to-beat delta
-        nowMs += 1000;
-        ce.ingestRawRr(rrFlat, nowMs);
-        ce.onSecondTick(nowMs, false, true, true, 108, 18, 108, i.toFloat() * 1.4f, 300.0f, 1.4f);
+        var rr = (i % 4 < 2) ? 730 : 770;
+        tMs += rr;
+        ce.ingestRawRr(rr, tMs);
+    }
+    ce.onSecondTick(tMs, true, true, 80, null, 108, 0.0f, 1.3f);
+    Test.assert(ce.breathingRateBrpm() == null);
+    Test.assertEqual(ce.stepsPerBreathLabel().equals("--"), true);
+
+    // When Garmin's native Firstbeat chest-strap respirationRate provides 24 br/min:
+    // MUST pass through exact 24 br/min unmodified, and compute exact 108 / 24 = 4.5 steps/breath!
+    ce.onSecondTick(tMs + 1000, true, true, 80, 24, 108, 0.0f, 1.3f);
+    Test.assertEqual(ce.breathingRateBrpm(), 24);
+    Test.assertEqual(ce.stepsPerBreathLabel().equals("4.5"), true);
+
+    // When cadence is 0 / null, stepsPerBreathLabel MUST return "--" (never "REST" or "SYNC" guesswork)
+    ce.onSecondTick(tMs + 2000, true, true, 80, 24, 0, null, 0.0f);
+    Test.assertEqual(ce.stepsPerBreathLabel().equals("--"), true);
+
+    // When strap disconnects, both breathingRateBrpm and hrvRmssd MUST return null ("--")
+    ce.onSecondTick(tMs + 3000, true, false, 82, 24, 108, 0.0f, 1.3f);
+    Test.assert(ce.breathingRateBrpm() == null);
+    Test.assert(ce.hrvRmssd() == null);
+
+    return true;
+}
+
+(:test)
+function hillImpactRequiresMeasuredFlatCalibrationWithZeroFakeSeeds(logger as Test.Logger) as Boolean {
+    var ce = new CardioRespEngine();
+    ce.resetForNewWorkout();
+
+    // 1. At workout start (and even if immediately climbing a +12% hill with zero flat walking!):
+    //    Flat baselines and deltas MUST remain strictly null ("--"), NEVER seeded to 106 bpm / 18 br / 32 ms!
+    Test.assertEqual(ce.hasFlatBaseline(), false);
+    Test.assert(ce.flatBaselineHr() == null);
+    Test.assert(ce.flatBaselineBrpm() == null);
+    Test.assert(ce.flatBaselineRmssd() == null);
+
+    var nowMs = 10000;
+    for (var u = 0; u < 20; u++) {
+        nowMs += 500;
+        ce.ingestRawRr(440, nowMs);
+        nowMs += 500;
+        ce.ingestRawRr(450, nowMs);
+        ce.onSecondTick(nowMs, true, true, 136, 30, 112, 12.0f, 1.1f);
+    }
+    Test.assertEqual(ce.hasFlatBaseline(), false);
+    Test.assert(ce.hrDeltaFromFlat() == null);
+    Test.assert(ce.brDeltaFromFlat() == null);
+    Test.assert(ce.hrvPctChangeFromFlat() == null);
+
+    // 2. Now walk 16 seconds on measured flat terrain (grade +0.5%, speed 1.35 m/s, HR 108, BR 18, rMSSD 36 ms):
+    for (var f = 0; f < 16; f++) {
+        nowMs += 500;
+        ce.ingestRawRr(537, nowMs);
+        nowMs += 500;
+        ce.ingestRawRr(573, nowMs); // |573 - 537| = 36 ms
+        ce.onSecondTick(nowMs, true, true, 108, 18, 108, 0.5f, 1.35f);
     }
 
-    Test.assertEqual(ce.gradePercentRounded(), 0);
-    Test.assertEqual(ce.flatBaselineHr() >= 104 && ce.flatBaselineHr() <= 112, true);
+    Test.assertEqual(ce.hasFlatBaseline(), true);
+    Test.assertEqual(ce.flatBaselineHr(), 108);
+    Test.assertEqual(ce.flatBaselineBrpm(), 18);
+    Test.assert(ce.flatBaselineRmssd() != null);
 
-    // 2. Hit a steep +15% hill for 25 seconds (~142 BPM = ~2 beats/sec ramping from 530ms down to 422ms, ~10ms clamp)
-    var baseDist = 20.0f * 1.4f;
-    for (var k = 1; k <= 25; k++) {
-        var ramp = (k < 6) ? (530 - k * 18) : 422;
+    // 3. Climb +14% grade at HR 140, BR 31, rMSSD 10 ms -> exact measured deltas vs this session's flat walk!
+    for (var c = 0; c < 15; c++) {
         nowMs += 500;
-        ce.ingestRawRr(ramp + 5, nowMs);
+        ce.ingestRawRr(424, nowMs);
         nowMs += 500;
-        ce.ingestRawRr(ramp - 5, nowMs);
-        var d = baseDist + k.toFloat() * 1.1f;
-        var z = 300.0f + (k.toFloat() * 1.1f * 0.15f);
-        ce.onSecondTick(nowMs, false, true, true, 142, 32, 114, d, z, 1.1f);
+        ce.ingestRawRr(434, nowMs); // |434 - 424| = 10 ms
+        ce.onSecondTick(nowMs, true, true, 140, 31, 114, 14.0f, 1.05f);
     }
 
-    var gPct = ce.gradePercentRounded();
-    Test.assert(gPct != null);
-    Test.assertEqual((gPct as Number) >= 13 && (gPct as Number) <= 16, true);
-
-    var dHr = ce.hrDeltaFromFlat();
-    var dBr = ce.brDeltaFromFlat();
-    var dHrv = ce.hrvPctChangeFromFlat();
-    Test.assert(dHr != null);
-    Test.assert(dBr != null);
-    Test.assert(dHrv != null);
-    Test.assertEqual((dHr as Number) >= 28, true);
-    Test.assertEqual((dBr as Number) >= 10, true);
-    Test.assertEqual((dHrv as Number) <= -45, true);
-
-    // Center-zero bipolar deviations MUST match signs truthfully: +HR right (>0), +BR right (>0), -HRV left (<0)!
-    Test.assertEqual(ce.hrSignedDeviation() > 0.20f, true);
-    Test.assertEqual(ce.brSignedDeviation() > 0.20f, true);
-    Test.assertEqual(ce.hrvSignedDeviation() < -0.35f, true);
-
-    // Both MODE_WALK and MODE_HIKE share the full 8-page rotation including PAGE_RESP_HRV (6) & PAGE_HILL_IMPACT (7)
-    var sess = new WorkoutSession();
-    Test.assertEqual(WorkoutSession.PAGE_COUNT, 8);
-    sess.setMode(WorkoutSession.MODE_WALK);
-    sess.setPage(WorkoutSession.PAGE_RESP_HRV);
-    Test.assertEqual(sess.page(), 6);
-    sess.nextPage();
-    Test.assertEqual(sess.page(), WorkoutSession.PAGE_HILL_IMPACT);
-    sess.setMode(WorkoutSession.MODE_HIKE);
-    sess.setPage(WorkoutSession.PAGE_HILL_IMPACT);
-    Test.assertEqual(sess.page(), 7);
+    Test.assertEqual(ce.hrDeltaFromFlat(), 32);
+    Test.assertEqual(ce.brDeltaFromFlat(), 13);
+    var hrvPct = ce.hrvPctChangeFromFlat();
+    Test.assert(hrvPct != null);
+    Test.assertEqual((hrvPct as Number) <= -45, true);
+    Test.assertEqual(ce.hrSignedDeviation() > 0.50f, true);
+    Test.assertEqual(ce.brSignedDeviation() > 0.40f, true);
+    Test.assertEqual(ce.hrvSignedDeviation() < -0.45f, true);
 
     return true;
 }

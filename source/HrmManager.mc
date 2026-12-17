@@ -26,20 +26,21 @@ class HrmBleDelegate extends BluetoothLowEnergy.BleDelegate {
 // Zero-Hijack External HRM 600 Verifier for Forerunner 965 (System 8 / CIQ 5.2).
 //
 // FIRST-PRINCIPLES NATIVE .FIT INTEGRITY ARCHITECTURE:
-//   Garmin's `ActivityRecording.Session` and Firstbeat Analytics (Exercise Load / EPOC,
-//   Aerobic & Anaerobic Training Effect, Recovery Time, Max HR, Avg HR, and HRV) ONLY record
-//   from Garmin's native OS `Toybox.Sensor` (`SENSOR_HEARTRATE`) connection.
+//   Garmin's `ActivityRecording.Session` and Firstbeat Analytics (Training Effect, Recovery Time,
+//   Exercise Load, Max HR, Avg HR, Calories, and Respiration) ONLY record from Garmin's native OS
+//   `Toybox.Sensor` (`SENSOR_HEARTRATE`) connection.
 //   Opening an active Connect IQ `BluetoothLowEnergy.pairDevice()` GATT socket or a raw
 //   `Ant.GenericChannel` (Device Type 120) steals the watch radio's single peripheral link
 //   away from Garmin's native Sensor manager—causing the app UI to display chest-strap BPM
-//   while Garmin silently records degraded wrist optical HR into the .FIT file!
+//   while Garmin silently records degraded wrist optical HR into the .FIT file.
 //
 //   Therefore, HrmManager NEVER opens a competing BLE GATT or raw ANT+ 120 connection:
-//     1. Inspects Garmin's native `Sensor.getRegisteredSensors(Sensor.SENSOR_HEARTRATE)`
-//        registry to match the exact external HRM paired & enabled in watch settings.
-//     2. Verifies physical HRM 600 presence via zero-connection duty-cycled BLE advertisement
-//        pulses (`SCAN_STATE_SCANNING` -> `SCAN_STATE_OFF`) + Garmin's shared native
-//        `AntPlus.RunningDynamics` tracker—giving native `Toybox.Sensor` a full 2.0s
+//     1. Queries Garmin's native `Sensor.getRegisteredSensors(Sensor.SENSOR_HEARTRATE)`
+//        registry to verify an external HRM is paired & enabled in native watch settings and
+//        match that exact registered sensor (never latching onto an unpaired/stranger BLE HRM).
+//     2. Verifies physical HRM presence via Garmin's shared native `AntPlus.RunningDynamics`
+//        (`DEVICE_STATE_TRACKING`) + zero-connection duty-cycled BLE advertisement pulses
+//        (`SCAN_STATE_SCANNING` -> `SCAN_STATE_OFF`), giving native `Toybox.Sensor` a full 2.0s
 //        uncontested radio head-start on startup and on manual reconnect.
 //     3. Requires live, fresh BPM samples from Garmin's native `Sensor` stream (`mLatestSystemHr`)
 //        before declaring `STATE_CONNECTED`, guaranteeing 1-to-1 identity between on-screen HR
@@ -80,7 +81,6 @@ class HrmManager {
     public static const ALERT_COOLDOWN_MS = 30000;
 
     public var hrServiceUuid as BluetoothLowEnergy.Uuid;
-    public var hrCharUuid as BluetoothLowEnergy.Uuid;
 
     private var mBleDelegate as HrmBleDelegate?;
     private var mBleReady as Boolean = false;
@@ -92,7 +92,6 @@ class HrmManager {
     private var mBlePassiveOnly as Boolean = true;
 
     private var mRunningDynamics as AntPlus.RunningDynamics? = null;
-    private var mCardioEngine as CardioRespEngine? = null;
     private var mSavedBleName as String? = null;
     private var mSavedAntId as Number = 0;
 
@@ -124,7 +123,6 @@ class HrmManager {
 
     private var mStrapBpm as Number? = null;
     private var mProtocol as String = "";
-    private var mSkinContact as Boolean = true;
     private var mLastPacketMs as Number? = null;
     private var mPacketCount as Number = 0;
 
@@ -137,62 +135,11 @@ class HrmManager {
 
     public function initialize() {
         hrServiceUuid = BluetoothLowEnergy.longToUuid(0x0000180D00001000L, 0x800000805F9B34FBL);
-        hrCharUuid = BluetoothLowEnergy.longToUuid(0x00002A3700001000L, 0x800000805F9B34FBL);
 
         loadSavedIdentity();
         refreshNativeRegisteredHrm();
         initBle();
         initRunningDynamics();
-    }
-
-    public function attachCardioEngine(engine as CardioRespEngine?) as Void {
-        mCardioEngine = engine;
-    }
-
-    public function forwardAntPayload(payload as Array<Number>, nowMs as Number) as Void {
-        if (mCardioEngine != null) {
-            (mCardioEngine as CardioRespEngine).onAntHrPayload(payload, nowMs);
-        }
-    }
-
-    public static function parseBleHrPayload(bytes as ByteArray or Array<Number>) as Number {
-        if (bytes.size() < 2) {
-            return 0;
-        }
-        var flags = bytes[0] & 0xFF;
-        var is16 = (flags & 0x01) != 0;
-        var bpm = 0;
-        if (is16) {
-            if (bytes.size() < 3) {
-                return 0;
-            }
-            bpm = (bytes[1] & 0xFF) | ((bytes[2] & 0xFF) << 8);
-        } else {
-            bpm = bytes[1] & 0xFF;
-        }
-        if (bpm <= 0 || bpm >= 250) {
-            return 0;
-        }
-        return bpm;
-    }
-
-    public static function parseBleSkinContact(bytes as ByteArray or Array<Number>) as Boolean {
-        if (bytes.size() < 1) {
-            return true;
-        }
-        var contactBits = ((bytes[0] & 0xFF) >> 1) & 0x03;
-        return contactBits != 2;
-    }
-
-    public static function parseAntHrPayload(payload as Array<Number>) as Number {
-        if (payload.size() < 8) {
-            return 0;
-        }
-        var bpm = payload[7] & 0xFF;
-        if (bpm <= 0 || bpm >= 250) {
-            return 0;
-        }
-        return bpm;
     }
 
     public static function isHrmDeviceName(name as String?) as Boolean {
@@ -219,7 +166,7 @@ class HrmManager {
 
     // Queries Garmin's native Settings -> Sensors & Accessories registry (`Toybox.Sensor`)
     // so we lock onto the exact external strap that Garmin's .FIT recorder uses, and detect
-    // if the user accidentally toggled their paired external HRM OFF in native watch settings.
+    // if no external HRM is paired or if the user toggled their external HRM OFF in watch settings.
     public function refreshNativeRegisteredHrm() as Void {
         mNativeBleAddress = null;
         mNativeSensorName = null;
@@ -295,8 +242,6 @@ class HrmManager {
         reconnectNowAt(System.getTimer(), true);
     }
 
-    // Preserved for unit-test & diagnostic API compatibility; HrmManager now ALWAYS operates
-    // in zero-hijack passive BLE verification mode so Garmin's native .FIT recorder is never blocked.
     public function setPassiveBleModeForTest(enabled as Boolean) as Void {
         mBlePassiveOnly = enabled ? true : true;
     }
@@ -320,8 +265,6 @@ class HrmManager {
             mBleDelegate = new HrmBleDelegate(self);
             BluetoothLowEnergy.setDelegate(mBleDelegate);
             mBleReady = true;
-            // Release any legacy Connect IQ sandbox BLE pairing left over from older builds
-            // so Garmin's native OS Sensors & Accessories manager owns 100% of BLE connections.
             releaseAnyLegacyCiqBlePairings();
         } catch (e) {
             mBleReady = false;
@@ -416,7 +359,7 @@ class HrmManager {
         mReconnectStartedMs = nowMs;
 
         // 1. Shut down Connect IQ passive BLE scanning completely BEFORE cycling Garmin's native
-        //    OS Sensor manager so zero CIQ radio activity competes with the native reconnect!
+        //    OS Sensor manager so zero CIQ radio activity competes with the native reconnect.
         stopBleScan(nowMs);
         releaseAnyLegacyCiqBlePairings();
         refreshNativeRegisteredHrm();
@@ -443,7 +386,6 @@ class HrmManager {
         }
     }
 
-    // Compatibility overload for 2-arg callers (tests/previews)
     public function onSecondTick(nowMs as Number, isWorkoutActive as Boolean) as Void {
         onSecondTickWithHr(nowMs, isWorkoutActive, mLatestSystemHr);
     }
@@ -521,7 +463,7 @@ class HrmManager {
                 }
                 mLastScanStopMs = nowMs;
             } else {
-                // Keep displayed strap BPM 100% synchronized with Garmin's live native .FIT HR stream!
+                // Keep displayed strap BPM 100% synchronized with Garmin's live native .FIT HR stream.
                 if (mLatestSystemHr != null && mLatestSystemHr > 0) {
                     mStrapBpm = mLatestSystemHr;
                 }
@@ -529,7 +471,7 @@ class HrmManager {
             }
         }
 
-        // Expire 15s active manual reconnect visual countdown cleanly (wraparound-proof!).
+        // Expire 15s active manual reconnect visual countdown cleanly (wraparound-proof).
         if (mState == STATE_RECONNECTING) {
             if (mReconnectStartedMs == null || Fmt.elapsedMs(nowMs, mReconnectStartedMs) >= RECONNECT_WINDOW_MS) {
                 mReconnectStartedMs = null;
@@ -562,8 +504,6 @@ class HrmManager {
             return;
         }
         if (mBleScanning) {
-            // Cap each scan window to 3.5s so if an advertisement window collided, we still
-            // transition through SCAN_STATE_OFF to flush the controller's duplicate filter.
             if (mLastScanStartMs == null || Fmt.elapsedMs(nowMs, mLastScanStartMs) >= PASSIVE_SCAN_MAX_ON_MS) {
                 stopBleScan(nowMs);
             }
@@ -602,13 +542,14 @@ class HrmManager {
     public function handleBleScanResults(scanResults as BluetoothLowEnergy.Iterator) as Void {
         var nowMs = System.getTimer();
 
-        // If already verified via 1-Hz native ANT+ RunningDynamics, keep BLE scanner off.
         if (mState == STATE_CONNECTED && mProtocol.find("ANT+") != null) {
             stopBleScan(nowMs);
             return;
         }
 
-        if (mAllRegisteredExternalDisabled) {
+        // Never claim STRAP from passive BLE advertisements if zero external HRMs are paired & enabled
+        // in Garmin's native Sensors & Accessories menu (otherwise Garmin's .FIT recorder cannot record it).
+        if (mAllRegisteredExternalDisabled || ((Sensor has :getRegisteredSensors) && !mHasEnabledNativeExternalHrm)) {
             stopBleScan(nowMs);
             return;
         }
@@ -634,7 +575,14 @@ class HrmManager {
                 var advertisesHr = scanAdvertisesHr(r);
                 var nameMatches = isHrmDeviceName(devName);
                 var matchesNativeName = (mNativeSensorName != null && devName != null && devName.equals(mNativeSensorName));
-                if (!matchesNativeAddr && !matchesNativeName && !advertisesHr && !nameMatches) {
+
+                // When Garmin's native registry supplies the paired BLE MAC address, strictly require
+                // matching that paired strap (preventing false green lock from a stranger's BLE strap at a trailhead).
+                if (mNativeBleAddress != null && (r has :hasAddress)) {
+                    if (!matchesNativeAddr && !matchesNativeName) {
+                        continue;
+                    }
+                } else if (!matchesNativeAddr && !matchesNativeName && !advertisesHr && !nameMatches) {
                     continue;
                 }
 
@@ -673,17 +621,12 @@ class HrmManager {
             }
         }
 
-        // Immediately stop scanning (`SCAN_STATE_OFF`) as soon as we catch the strap's advertisement!
-        // Turning the scanner OFF flushes Garmin's BLE HCI duplicate filter for the next pulse,
-        // cuts BLE scan power by ~75%, and NEVER calls pairDevice() so native .FIT HR is undisturbed.
         stopBleScan(nowMs);
 
         if (hasFreshNativeHr(nowMs)) {
             mLastRadioBeaconMs = null;
             onExternalHrPacket(mLatestSystemHr as Number, "BLE", 0, nowMs);
         } else {
-            // Hold the verified radio sighting up to 4.5s until Garmin's native Sensor delivers real BPM
-            // (never fabricate a dummy 72 BPM before native .FIT HR has actually latched!).
             mLastRadioBeaconMs = nowMs;
             mLastRadioProto = "BLE";
             mLastRadioAntId = 0;
@@ -730,8 +673,6 @@ class HrmManager {
             return;
         }
 
-        // Hysteresis when recovering from a drop during an active workout: require
-        // at least 2 sightings spanning 600..12000 ms so a single transient spike never fires LOCKED.
         if (mEverConnected && mIsWorkoutActive) {
             if (mCandidatePackets == 0 || mCandidateFirstMs == null) {
                 mCandidateFirstMs = nowMs;
@@ -758,7 +699,6 @@ class HrmManager {
 
         if (!mEverConnected) {
             mEverConnected = true;
-            // Subtle silent 50ms tick on initial Lobby lock (no noisy beep while staring at screen).
             buzzTap();
         } else if (hadDroppedInWorkout) {
             alertConnected(nowMs);
@@ -798,13 +738,13 @@ class HrmManager {
             if (Toybox has :Attention) {
                 if (ds.vibrateOn && (Attention has :vibrate)) {
                     Attention.vibrate([
-                        new Attention.VibeProfile(75, 110),
-                        new Attention.VibeProfile(0, 80),
-                        new Attention.VibeProfile(85, 130)
+                        new Attention.VibeProfile(80, 100),
+                        new Attention.VibeProfile(0, 60),
+                        new Attention.VibeProfile(100, 140)
                     ]);
                 }
                 if (ds.tonesOn && (Attention has :playTone)) {
-                    Attention.playTone(Attention.TONE_KEY);
+                    Attention.playTone(Attention.TONE_LOUD_BEEP);
                 }
             }
         } catch (e) {
@@ -821,9 +761,9 @@ class HrmManager {
             if (Toybox has :Attention) {
                 if (ds.vibrateOn && (Attention has :vibrate)) {
                     Attention.vibrate([
-                        new Attention.VibeProfile(95, 260),
-                        new Attention.VibeProfile(0, 110),
-                        new Attention.VibeProfile(95, 260)
+                        new Attention.VibeProfile(100, 260),
+                        new Attention.VibeProfile(0, 100),
+                        new Attention.VibeProfile(100, 260)
                     ]);
                 }
                 if (ds.tonesOn && (Attention has :playTone)) {
@@ -834,14 +774,14 @@ class HrmManager {
         }
     }
 
-    // --- Public Inspection API for Views ---
+    // --- Public State Getters for View Rendering ---
 
     public function state() as Number {
         return mState;
     }
 
     public function isConnected() as Boolean {
-        return mState == STATE_CONNECTED && mStrapBpm != null;
+        return mState == STATE_CONNECTED;
     }
 
     public function strapBpm() as Number? {
@@ -852,8 +792,24 @@ class HrmManager {
         return mProtocol;
     }
 
-    public function hasSkinContact() as Boolean {
-        return mSkinContact;
+    public function displayStrapTitle() as String {
+        var label = "HRM STRAP";
+        var rawName = (mNativeSensorName != null && (mNativeSensorName as String).length() > 0)
+            ? (mNativeSensorName as String)
+            : mSavedBleName;
+        if (rawName != null) {
+            var up = (rawName as String).toUpper();
+            if (up.find("HRM 600") != null || up.find("HRM-600") != null || up.find("HRM600") != null) {
+                label = "HRM 600";
+            } else if ((rawName as String).length() <= 11) {
+                label = up;
+            }
+        }
+        return (mProtocol.length() > 0) ? (label + " · " + mProtocol) : label;
+    }
+
+    public function packetCount() as Number {
+        return mPacketCount;
     }
 
     public function reconnectSecondsLeft(nowMs as Number) as Number {
@@ -861,14 +817,10 @@ class HrmManager {
             return 0;
         }
         var elapsed = Fmt.elapsedMs(nowMs, mReconnectStartedMs);
-        if (elapsed < 0 || elapsed >= RECONNECT_WINDOW_MS) {
+        var remMs = RECONNECT_WINDOW_MS - elapsed;
+        if (remMs <= 0) {
             return 0;
         }
-        var rem = RECONNECT_WINDOW_MS - elapsed;
-        return ((rem + 999) / 1000).toNumber();
-    }
-
-    public function packetCount() as Number {
-        return mPacketCount;
+        return ((remMs + 999) / 1000).toNumber();
     }
 }

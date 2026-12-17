@@ -11,10 +11,6 @@
     <string id="ConfirmDiscard">Discard this activity?</string>
     <string id="FitStepsLabel">Activity Steps</string>
     <string id="FitStepsUnits">steps</string>
-    <string id="FitStrapHrLabel">HRM Strap HR</string>
-    <string id="FitStrapHrUnits">bpm</string>
     <string id="FitHrvLabel">HRV rMSSD</string>
     <string id="FitHrvUnits">ms</string>
-    <string id="FitRespLabel">Breathing Rate</string>
-    <string id="FitRespUnits">brpm</string>
 </strings>

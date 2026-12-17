@@ -2,12 +2,13 @@ import Toybox.Lang;
 import Toybox.UserProfile;
 
 // Personal 5-Zone HR calculator and cumulative time + distance accumulator.
-// Reads the wearer's configured FR965 HR zone thresholds via UserProfile;
-// validates monotonicity before accepting so corrupt/empty simulator profiles
-// fall back cleanly to standard thresholds.
+// Reads the wearer's configured FR965 HR zone thresholds via UserProfile.
+// NEVER substitutes fictional hardcoded zones if UserProfile thresholds are unavailable:
+// when valid zones are absent, zoneForBpm() returns -1 ("Z-") and no fake zone time is bucketed.
 class ZoneTracker {
     // [minZ1, maxZ1, maxZ2, maxZ3, maxZ4, maxZ5]
     private var mThresholds as Array<Number>;
+    private var mHasValidZones as Boolean = false;
     private var mZoneSec as Array<Number>;
     private var mZoneDistM as Array<Float>;
     private var mBelowSec as Number = 0;
@@ -15,12 +16,13 @@ class ZoneTracker {
     private var mTrackedSec as Number = 0;
 
     public function initialize(customThresholds as Array<Number>?) {
-        mThresholds = [95, 114, 133, 152, 171, 190];
+        mThresholds = [0, 0, 0, 0, 0, 0];
         mZoneSec = [0, 0, 0, 0, 0, 0];
         mZoneDistM = [0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f];
 
         if (customThresholds != null && isValidThresholds(customThresholds)) {
             copyThresholds(customThresholds);
+            mHasValidZones = true;
         } else {
             loadFromProfile();
         }
@@ -54,11 +56,16 @@ class ZoneTracker {
                 var z = UserProfile.getHeartRateZones(UserProfile.HR_ZONE_SPORT_GENERIC);
                 if (isValidThresholds(z)) {
                     copyThresholds(z);
+                    mHasValidZones = true;
+                    return;
                 }
             }
         } catch (e) {
-            // Retain validated fallback thresholds.
         }
+    }
+
+    public function hasValidZones() as Boolean {
+        return mHasValidZones;
     }
 
     public function reset() as Void {
@@ -75,9 +82,9 @@ class ZoneTracker {
         return mThresholds;
     }
 
-    // Returns -1 when HR is missing/invalid, 0 when below Z1, or 1..5 for Zones 1..5.
+    // Returns -1 when HR or valid personal zones are missing, 0 when below Z1, or 1..5 for Zones 1..5.
     public function zoneForBpm(bpm as Number?) as Number {
-        if (bpm == null || bpm <= 0) {
+        if (!mHasValidZones || bpm == null || bpm <= 0) {
             return -1;
         }
         if (bpm < mThresholds[0]) { return 0; }
@@ -88,26 +95,6 @@ class ZoneTracker {
         return 5;
     }
 
-    // Fractional position across the 5-zone gauge [0.0 .. 5.0] for pointer rendering.
-    public function gaugeFraction(bpm as Number?) as Float {
-        if (bpm == null || bpm <= 0) {
-            return -1.0f;
-        }
-        if (bpm <= mThresholds[0]) {
-            return 0.0f;
-        }
-        for (var z = 1; z <= 5; z++) {
-            var lo = mThresholds[z - 1];
-            var hi = mThresholds[z];
-            if (bpm <= hi) {
-                var span = (hi - lo).toFloat();
-                var frac = (span > 0.0f) ? ((bpm - lo).toFloat() / span) : 0.0f;
-                return (z - 1).toFloat() + frac;
-            }
-        }
-        return 5.0f;
-    }
-
     // Accumulate active workout seconds and distance delta into the active HR zone.
     public function recordTick(bpm as Number?, dtSec as Number, deltaDistM as Float) as Void {
         if (dtSec <= 0) {
@@ -116,7 +103,6 @@ class ZoneTracker {
         var dM = (deltaDistM > 0.0f) ? deltaDistM : 0.0f;
         var z = zoneForBpm(bpm);
         if (z < 0) {
-            // Missing HR sample: do not fabricate zone time or distance.
             return;
         }
         mTrackedSec += dtSec;

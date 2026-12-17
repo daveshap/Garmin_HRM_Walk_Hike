@@ -2,100 +2,72 @@
 GARMIN HRM WALK / HIKE — ENGINEERING & VALIDATION LOG (2026-12-17)
 ========================================================================================================
 
-1. FIELD-TEST ROOT-CAUSE AUDIT: EXERCISE LOAD (25 vs. GARMIN 12) & LOAD RATIO (1.8 vs. GARMIN 1.2)
+1. FULL-APP ZERO-GUESSWORK & DATA-INTEGRITY AUDIT (EXCISIONS & GROUND-TRUTH REFACTOR)
 --------------------------------------------------------------------------------------------------------
-- Field-Test Observation (Morning Walk, 2026-12-17):
-  - Zero-Hijack Native `.FIT` HRM recording succeeded end-to-end: live HR chart and Garmin Connect `.FIT`
-    capture worked cleanly.
-  - However, the post-save After-Action Report displayed:
-    1. **Exercise Load = `25`** while Garmin Connect saved **Exercise Load = `12`**.
-    2. **Acute / Chronic Load Ratio = `~1.8` (`~180 / ~100`)** while Garmin Connect showed **`1.2` (`120 / 100`)**.
+- Audit Mandate:
+  - Audit every metric, formula, seed, fallback, and legacy code path across all Monkey C modules.
+  - Excise 100% of reverse-engineered guesses, synthetic fallbacks, seeded baselines, fake `0`
+    placeholders for unavailable (`null`) telemetry, and dead pre-Zero-Hijack code.
+  - Where Garmin Connect IQ does not expose a native metric accurately, remove it outright rather
+    than estimating it.
 
-- Root Cause #1 — Why Exercise Load Read `25` Instead of `12`:
-  1. **Linear TRIMP Accumulation vs. Firstbeat Peak-EPOC Saturation:**
-     - Garmin's Exercise Load is Firstbeat **Peak EPOC** (`ml O2 / kg`), not cumulative Banister TRIMP.
-     - During steady Zone 1 / Zone 2 walking (`~40–50% HRR`), the fast O2-deficit EPOC compartment reaches
-       a dynamic steady state within `~5.5 minutes` (`tau_on ~ 330 s`) as aerobic metabolism clears oxygen
-       debt at nearly the same rate it is produced, leaving only minor slow metabolic drift (`~0.15 EPOC/min`).
-     - Integrating per-second `HRR * exp(b * HRR)` linearly across 30+ minutes caused steady low-intensity
-       walks to double their true Peak EPOC.
-  2. **Fitness-Independent `TE -> Exercise Load` Curve:**
-     - Firstbeat's Aerobic Training Effect (`0.0..5.0`) is normalized to the individual's fitness level
-       (`Activity Class` / 28-day Chronic Load). The same `TE = 1.6` corresponds to **Peak EPOC `~12`** for a
-       wearer with `Chronic Load = 100` (`Activity Class ~ 45`), versus `~25` for a high-volume runner with
-       `Chronic Load ~ 400–500`. Our prior `6.5 * te^2.48` curve assumed a `~450` Chronic Load baseline.
+- Metrics Garmin Connect IQ Does NOT Expose (Excised Completely):
+  1. **Exercise Load, Acute Load, Chronic Load, and Acute:Chronic Load Ratio (`LoadHistoryEngine.mc` Deleted):**
+     - Confirmed against Connect IQ SDK 9.2.0 (`Activity.Info`, `ActivityMonitor`, `UserProfile`,
+       `Complications`) and Garmin Developer Forums: Connect IQ provides **no API access** to Firstbeat
+       Exercise Load (Peak EPOC), Acute Load, Chronic Load, or Load Ratio, and `UserProfile.UserActivity`
+       lacks heart rate and elevation for historical workouts.
+     - Deleted `source/LoadHistoryEngine.mc` completely, purged `"loadHistV1"` and `"loadHistV2"` from
+       `Application.Storage` on launch, removed the estimated `LOAD RATIO` page and `LOAD` cell from
+       the After-Action Report, and consolidated `PHASE_SAVED` into **3 pure native Garmin pages**:
+       * **Page 1/3 (`WALK SAVED` / `HIKE SAVED`):** Native `elapsedDistance`, `timerTime`, `averageSpeed`
+         (`PACE`), and measured active `STEPS`.
+       * **Page 2/3 (`TRAINING EFFECT`):** Native Firstbeat `Activity.Info.trainingEffect` (`0.0–5.0` +
+         `0..5` ruler) over a spacious 2-column native deck: `RECOVERY` (`ActivityMonitor.timeToRecovery`)
+         | `CALORIES` (`Activity.Info.calories`).
+       * **Page 3/3 (`HEART & CLIMB`):** Recorded 1-Hz `HR` curve + native `.FIT` `averageHeartRate` /
+         `maxHeartRate` + native `.FIT` `totalAscent` / `totalDescent`.
 
-- Root Cause #2 — Why Acute / Chronic Ratio Read `~1.8` (`~180 / ~100`) Instead of `1.2` (`120 / 100`):
-  - Confirming Connect IQ SDK 9.2.0 (`Toybox.Complications`, `Activity.Info`, `UserProfile`): Connect IQ
-    does not expose native Garmin Acute Load, Chronic Load, or Exercise Load directly to watch apps.
-  - Three compounding defects inflated our local Acute Load calculation to `~180`:
-    1. **Stale `"loadHistV1"` Storage Contamination:** `Application.Storage` still held yesterday's
-       uncalibrated test entries from earlier builds.
-    2. **Asymmetric 7-Day Passive `ActivityMonitor.getHistory()` Pollution:** `ActivityMonitor.getHistory()`
-       only provides **7 days** of all-day passive `activeMinutes` (household steps, errands), whereas
-       `UserProfile.getUserActivityHistory()` spans 28 days of recorded workouts. Injecting passive
-       `activeMinutes` inflated *only* the 7-day Acute numerator while leaving days `8..28` untouched.
-    3. **7-Day EWMA (`ewma7 * 7.0`, `lambda = 0.25`) Over-Weighting Today (`1.75x` vs. `1.00x`):**
-       Multiplying `0.25 * todayLoad` by `7.0` added **`1.75x` of today's load** to Acute Load instead of
-       Garmin's true `1.00x` Day-0 weight.
+- Hidden Heuristics, Seeds, Placeholders & Legacy Ghosts Caught and Excised:
+  2. **Synthetic R-R RSA Respiration Wave-Counter Blended Into Native Firstbeat Respiration (`CardioRespEngine.mc`):**
+     - Removed `updateRsaRespiration()` / `mRsaBrpm` completely. `BR / MIN` now displays **100% unmodified
+       native Garmin Firstbeat `ActivityMonitor.getInfo().respirationRate`** when the chest strap is
+       connected, and `--` when `null` or disconnected (never substituting a zero-crossing guess).
+  3. **Hardcoded & Lobby-Guessed Flat-Walking Baselines on Page 8 (`106 bpm`, `18 br/min`, `32 ms`, `standing + 18`):**
+     - Removed all hardcoded and Lobby standing-still baseline seeds in `CardioRespEngine.mc`.
+     - Flat baselines (`mFlatHrMean`, `mFlatBrMean`, `mFlatHrvMean`) now start strictly `null` (`CAL ON FLAT`
+       divider + `--` rows) and unlock (`VS FLAT`) **only** after `>= 15` active seconds of real flat-ground
+       walking (`speed >= 0.50 m/s` and `|measuredGradePct| <= 2.5%`) in the current workout.
+  4. **Idealized Minetti Treadmill `"HILL COST (1.5x)"` & Placeholder `"0%"` Grade (`WalkHikeView.mc`, `StepSegmentTracker.mc`):**
+     - Removed `computeMinettiMultiplier` (`HILL COST`) and replaced Page 8's upper-right readout with
+       pure measured kinematic **Vertical Speed (`VERT · FT/H` / `VERT · M/H` = `dAlt / dt * 3600`)**.
+     - Fixed `WalkHikeView` and `StepSegmentTracker` so unmeasured grade (at start or while standing still
+       on a slope) renders `--` instead of fake `0%`.
+  5. **Hardcoded Fallback HR Zones (`[95, 114, 133, 152, 171, 190]` in `ZoneTracker.mc`):**
+     - Removed fictional fallback zones. If `UserProfile.getHeartRateZones(HR_ZONE_SPORT_GENERIC)` is
+       unavailable/invalid, `hasValidZones()` is `false` and `zoneForBpm()` returns `-1` (`Z-` / `--:--`).
+  6. **Textbook `rMSSD` Truncation & Lag Removal (`CardioRespEngine.mc`):**
+     - Removed arbitrary `150 ms` consecutive-delta clamp (which truncated genuine high-vagal resting
+       beats) and extra `0.62/0.38` IIR smoothing, computing exact `sqrt(mean((RR_i - RR_{i-1})^2))`
+       with a `10 s` freshness timeout to `--`.
+  7. **`null` -> Fake `0` & `"REST"` / `"SYNC"` Word Assumptions (`WorkoutSession.mc`, `WalkHikeView.mc`):**
+     - `liveCaloriesValue()` returns `null` (`--`) when `Activity.Info.calories` is `null` (never fake `0`).
+     - Saved `distM`, `steps`, `calories`, `ascentM`, and `descentM` preserve `null` / `-1` (`--`) when
+       unavailable while still rendering genuine `0` when Garmin reports `0`.
+     - `STEPS / BR` renders exact `currentCadence / respirationRate` when both are `> 0`, and `--` otherwise
+       (removed `"REST"` and `"SYNC"` guesses).
+  8. **Dead Pre-Zero-Hijack Code & Unpaired BLE Scan Tightening (`HrmManager.mc`, `WorkoutSession.mc`):**
+     - Removed dead `mSkinContact` (`"WET STRAP PADS"`), dead `mStrapBatteryPct`, unused raw ANT+/BLE
+       payload parsers, unused `DFA α1` buffers, and redundant `strap_bpm` / `resp_brpm` `.FIT` fields.
+     - Tightened `handleBleScanResults` so passive BLE scanning refuses to lock if zero external HRMs
+       are enabled in native watch settings, and strictly matches the registered strap's `:bleAddress`
+       when provided by Garmin's sensor registry (preventing false green locks from strangers' straps).
 
-- First-Principles Fix (`source/LoadHistoryEngine.mc`):
-  1. **Two-Compartment Firstbeat Dynamic Peak-EPOC ODE (`updateLiveLoad`):**
-     - `mFastEpoc` approaches steady-state target `34.0 * hrr^2.15 * gradeBoost` with `tau_on = 330 s`
-       when rising and `tau_off = 900 s` during recovery drops.
-     - `mSlowEpoc` integrates gentle Z1/Z2 drift (`1.32 * hrr^2.30 / min`) plus exponential above-VT1
-       (`hrr > 0.52`) metabolic accumulation (`32.0 * (hrr - 0.52)^1.70 * gradeBoost / min`, clearing at
-       `tau = 2400 s` below `hrr < 0.38`), tracking `mPeakEpoc = max(mPeakEpoc, mFastEpoc + mSlowEpoc)`.
-     - Anchors `60%` to `teToExerciseLoadForBaseline(te, chronicBaseline)` (`3.70 * te^2.52 * fitMult`
-       where `fitMult = sqrt(chronic / 100)` clamped to `[0.75..2.30]`), yielding:
-       * `~18.5 min` 1-mile walk (`~110 bpm`, `TE ~ 1.05`) -> **Exercise Load `~8`**
-       * `~30 min` morning walk (`~113 bpm`, `TE ~ 1.6`, `Chronic = 100`) -> **Exercise Load `12`**
-       * `~18 min` low-HR stroll (`~88 bpm`, `TE ~ 0.6`) -> **Exercise Load `2`**
-       * `~45 min` brisk Z2 walk (`~118 bpm`, `TE ~ 2.0`) -> **Exercise Load `~21`**
-       * `~60 min` steep Z3 hike (`~146 bpm`, `+15%`, `TE ~ 3.4`) -> **Exercise Load `~142`**
-  2. **Garmin 10-Day Decaying Acute Kernel & Clean `"loadHistV2"` Store:**
-     - Migrated storage key to `"loadHistV2"` and explicitly deletes `"loadHistV1"` on load.
-     - Removed `ActivityMonitor.getHistory()` passive `activeMinutes` backfill completely; backfills
-       strictly from recorded workouts (`UserProfile.getUserActivityHistory()`) via saturating
-       `estimateHistoryActivityLoad`.
-     - Replaced `ewma7 * 7.0` with Garmin's 10-day decay kernel `w[k] = exp(-0.0854 * k)` (`k = 0..9`:
-       `[1.0000, 0.9181, 0.8430, 0.7740, 0.7106, 0.6525, 0.5991, 0.5500, 0.5050, 0.4637]`, sum = `7.000`),
-       so today's `12`-point walk adds exactly `+12` (`108 -> 120`, `120 / 100 = 1.20 OPTIMAL`).
-
-
-2. PAGE 7 `CALORIES` SWAP & 4 BESPOKE AFTER-ACTION REPORT SCREENS (`WalkHikeView.mc`, `WorkoutSession.mc`)
---------------------------------------------------------------------------------------------------------
-- Active Page 7 (`PAGE_RESP_HRV`, Second-to-Last Page):
-  - Replaced `AEROBIC · α1` in the lower-right quadrant with **`CALORIES`** (`WorkoutSession.liveCaloriesValue()`
-    from `Activity.Info.calories`), rendered in warm off-white `Pal.INK` so it stays live even if the chest
-    strap disconnects mid-walk while `BR / MIN`, `STEPS / BR`, and `HRV · MS` quarantine cleanly to `--`.
-  - Locked top `[ STRAP ]` / `[ NO STRAP ]` annunciator width to `146 px` (`+ 92 px` `[ GPS ]`) across all
-    states so `[ GPS ]` never shifts horizontally on strap drop, and added `+10 px` breathing room above the
-    2×2 split crosshairs.
-
-- 4 Visually Distinctive After-Action Report Screens (`PHASE_SAVED` — Zero 2×2 Text Grids):
-  - **AAR Page 1 (`WALK SAVED` / `HIKE SAVED`):** Monumental `112 px` optically centered distance hero
-    (`1.68 MI`) above a clean 3-column shelf (`TIME | PACE | STEPS`) and single `[ DONE ]` pill button.
-  - **AAR Page 2 (`LOAD RATIO`):** Hero ratio + classification (`1.20 OPTIMAL` / `1.44 HIGH`) over a
-    `0.8–1.3` green sweet-spot tunnel bar with live glowing marker dot, backed by dual proportional
-    horizontal comparison bars (`ACUTE` `120` vs. `CHRONIC` `100`).
-  - **AAR Page 3 (`SESSION EFFORT`):** Unified `1.6 AEROBIC / MINOR` hero above a continuous 5-segment
-    `0..5` stepped ruler (`0  1  2  3  4  5` edge boundary ticks, partial fill stopping cleanly at the
-    marker dot), above a 3-column cost shelf (`LOAD | RECOVERY | CALORIES`).
-  - **AAR Page 4 (`HEART & CLIMB`):** Borderless coral-crimson full-session `HR` area curve normalized to
-    the plotted series bounds with right-axis min/max ticks, peak dot, and `AVG / MAX BPM` caption, over
-    a 2-column directional terrain split (`↑ ASCENT · FT` in mint vs. `↓ DESCENT · FT` in sky-blue).
-
-- Blind Visual Verification Progression (FR965 Simulator `454×454` Live PNG Captures):
-  - **Pass V15 (`FAIL`):** Caught grey-boxed blue HR sparkline looking like elevation, split ownership on
-    Page 3's 2×2 effort grid, amber overuse on neutral totals, and `10 px` `[ GPS ]` shift on strap drop.
-  - **Pass V16 (`FAIL`):** Confirmed Pages 1, 2, 4, and Active Page 7 clean, but caught center-labeled
-    `1 2 3 4 5` segments on `SESSION EFFORT` creating an off-by-one read at `1.6` (`2` highlighted).
-  - **Pass V17 (`PASS — Ship-ready`):** Verified continuous `0..5` boundary-ticked ruler, zero monotony,
-    clear single-button `[ DONE ]` affordance, and generous circular bezel margins across all 7 captures.
-
-- Final Verification:
-  - `node tools/check_walk_hike.js`: `PASS` (12 modules, 0 warnings, zero-hijack native `.FIT` radio audit).
-  - FR965 simulator unit tests (`monkey-tests.jungle`): **`24/24 PASS`** (`failed=0, errors=0, 0 warnings`).
-  - Release `.prg` (`-r -O 2p -w`, `0` warnings) built to both `bin/Garmin_HRM_Walk_Hike.prg` and
-    `source/Garmin_HRM_Walk_Hike.prg`.
+- Verification & Saved Build State (Paused per User Hardware Halt at 2026-12-17 11:23 EST):
+  - `node tools/check_walk_hike.js`: `PASS` (11 modules, 0 warnings, zero-hijack native `.FIT` radio audit).
+  - FR965 simulator unit tests (`monkey-tests.jungle`): **`19/19 PASS`** (`failed=0, errors=0, 0 warnings`).
+  - Release `.prg` (`-r -O 2p -w`, `0` warnings, `67,180` bytes) saved to both:
+    * `C:\Garmin_HRM_Walk_Hike\bin\Garmin_HRM_Walk_Hike.prg`
+    * `C:\Garmin_HRM_Walk_Hike\source\Garmin_HRM_Walk_Hike.prg`
+  - Simulator V11 screenshots saved in `scratch/sim_preview/v11_*.png`; all background processes and
+    subagents halted immediately on user request (pending resume of final blind visual review when ready).

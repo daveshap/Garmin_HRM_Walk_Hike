@@ -1,17 +1,21 @@
 import Toybox.Lang;
 
 // Tracks active-only workout steps (excluding paused intervals and handling
-// midnight daily-step rollovers) plus smoothed trail grade (%) and vertical speed.
+// midnight daily-step rollovers) plus purely kinematic trail grade (%) and
+// vertical climb/descent speed (ft/hr or m/hr) from measured distance & altitude.
+// Never fabricates "0" steps when step telemetry is null, and never reports "0%"
+// grade when standing still or before >= 10 m of horizontal travel has been measured.
 class StepSegmentTracker {
     private const RING_SIZE = 16;
 
     private var mTotalSteps as Number = 0;
+    private var mHasSteps as Boolean = false;
     private var mPrevDailySteps as Number? = null;
     private var mActive as Boolean = false;
 
     private var mPrevDistM as Float = 0.0f;
 
-    // Circular buffer for smoothed grade (%) and vertical speed (m/h)
+    // Circular buffer for kinematic grade (%) and vertical speed (m/h)
     private var mHistDist as Array<Float>;
     private var mHistAlt as Array<Float>;
     private var mHistSec as Array<Number>;
@@ -30,6 +34,7 @@ class StepSegmentTracker {
 
     public function reset() as Void {
         mTotalSteps = 0;
+        mHasSteps = false;
         mPrevDailySteps = null;
         mActive = false;
         mPrevDistM = 0.0f;
@@ -46,7 +51,12 @@ class StepSegmentTracker {
 
     public function onStartOrResume(rawDailySteps as Number?, currentDistM as Float?) as Void {
         mActive = true;
-        mPrevDailySteps = rawDailySteps;
+        if (rawDailySteps != null && rawDailySteps >= 0) {
+            mHasSteps = true;
+            mPrevDailySteps = rawDailySteps;
+        } else {
+            mPrevDailySteps = null;
+        }
         if (currentDistM != null && currentDistM >= 0.0f) {
             mPrevDistM = currentDistM;
         }
@@ -55,6 +65,8 @@ class StepSegmentTracker {
     public function onPause() as Void {
         mActive = false;
         mPrevDailySteps = null;
+        mGradePct = null;
+        mVertSpeedMph = null;
     }
 
     // Returns positive distance delta in meters for this active tick (for ZoneTracker).
@@ -70,6 +82,7 @@ class StepSegmentTracker {
 
         // 1. Pause-aware activity steps with midnight-reset protection
         if (rawDailySteps != null && rawDailySteps >= 0) {
+            mHasSteps = true;
             if (mPrevDailySteps != null) {
                 if (rawDailySteps >= mPrevDailySteps) {
                     mTotalSteps += (rawDailySteps - mPrevDailySteps);
@@ -88,7 +101,7 @@ class StepSegmentTracker {
             mPrevDistM = elapsedDistM;
         }
 
-        // 3. Smoothed trail grade (%) & vertical speed (m/hr) over ~15s window
+        // 3. Purely kinematic trail grade (rise / run %) & vertical speed (rise / time) over ~15s window
         if (altitudeM != null && elapsedDistM != null) {
             if (mHistCount > 0) {
                 var oldestIdx = (mHistCount < RING_SIZE)
@@ -100,15 +113,18 @@ class StepSegmentTracker {
 
                 if (dt >= 5) {
                     mVertSpeedMph = (dAlt / dt.toFloat()) * 3600.0f;
+                } else {
+                    mVertSpeedMph = null;
                 }
-                if (dHoriz >= 12.0f) {
+
+                if (dHoriz >= 10.0f) {
                     var pct = (dAlt / dHoriz) * 100.0f;
                     if (pct > 99.0f) { pct = 99.0f; }
                     if (pct < -99.0f) { pct = -99.0f; }
                     mGradePct = pct;
                 } else if (dt >= 15 && dHoriz < 3.0f) {
-                    // Standing still: clear moving grade
-                    mGradePct = 0.0f;
+                    // Standing still: horizontal run ~0 makes rise/run undefined -> report null ("--"), NEVER fake 0%!
+                    mGradePct = null;
                 }
             }
 
@@ -120,25 +136,43 @@ class StepSegmentTracker {
             if (mHistCount < RING_SIZE) {
                 mHistCount += 1;
             }
+        } else {
+            mGradePct = null;
+            mVertSpeedMph = null;
         }
 
         return dDist;
+    }
+
+    public function hasSteps() as Boolean {
+        return mHasSteps;
     }
 
     public function totalSteps() as Number {
         return mTotalSteps;
     }
 
+    public function stepsOrNull() as Number? {
+        return mHasSteps ? mTotalSteps : null;
+    }
+
     public function gradePercent() as Float? {
         return mGradePct;
     }
 
-    // Vertical speed in ft/hr or m/hr.
+    public function gradePercentRounded() as Number? {
+        if (mGradePct == null) {
+            return null;
+        }
+        return Fmt.round(mGradePct as Float);
+    }
+
+    // Vertical speed in ft/hr or m/hr (null until >= 5s of valid barometric altitude observations).
     public function verticalSpeed(isMetricElev as Boolean) as Number? {
         if (mVertSpeedMph == null) {
             return null;
         }
-        var v = isMetricElev ? mVertSpeedMph : (mVertSpeedMph * 3.28084f);
+        var v = isMetricElev ? (mVertSpeedMph as Float) : ((mVertSpeedMph as Float) * 3.28084f);
         return Fmt.round(v);
     }
 }

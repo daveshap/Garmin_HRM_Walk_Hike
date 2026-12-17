@@ -13,9 +13,15 @@ import Toybox.Timer;
 import Toybox.WatchUi;
 import Toybox.Weather;
 
-// Coordinates Walk vs. Hike ActivityRecording sessions, 1-Hz sampling, HRM status,
-// personal HR zones, full-activity HR & elevation time series, activity steps,
-// GPS lock, solar/sunset telemetry, and FitContributor developer fields.
+// Coordinates Walk vs. Hike ActivityRecording sessions, 1-Hz sampling, zero-hijack HRM status,
+// personal UserProfile HR zones, full-activity HR & elevation time series, activity steps,
+// kinematic grade/vertical-speed, native Firstbeat respiration/TE/recovery/calories,
+// GPS lock, solar/sunset telemetry, and non-redundant FitContributor developer fields.
+//
+// STRICT ZERO-GUESSWORK POLICY:
+//   Every displayed and saved metric comes strictly from a real hardware sensor stream or
+//   Garmin's native Toybox / .FIT engine. Whenever a sensor or Garmin field is unavailable
+//   (`null`), it remains `null` / `-1` and renders `--`—never a placeholder or imputed guess.
 class WorkoutSession {
     public static const MODE_WALK = 0;
     public static const MODE_HIKE = 1;
@@ -31,20 +37,17 @@ class WorkoutSession {
     public static const PAGE_ALTITUDE = 3;       // Page 4: Elevation Trend (integrated current alt) + Ascent/Descent
     public static const PAGE_VECTOR = 4;         // Page 5: Avionics Compass Tape/Heading + Giant Pace
     public static const PAGE_CLOCK_SUNSET = 5;   // Page 6: Giant Clock + Day/Date + Sunset Countdown
-    public static const PAGE_RESP_HRV = 6;       // Page 7: Live Respiration, Steps:Breath & Beat-to-Beat HRV / DFA a1
-    public static const PAGE_HILL_IMPACT = 7;    // Page 8: Unified Hill & Effort Impact (Grade/Cost + HR/BR/HRV Surge)
+    public static const PAGE_RESP_HRV = 6;       // Page 7: Native Respiration, Steps/Breath, Beat-to-Beat HRV & Calories
+    public static const PAGE_HILL_IMPACT = 7;    // Page 8: Kinematic Grade % & Vertical Speed + Measured-Flat HR/BR/HRV Deltas
     public static const PAGE_COUNT = 8;
 
-    public static const SUMMARY_TOTALS = 0;        // AAR Page 1: Distance, Time, Avg Pace & Steps
-    public static const SUMMARY_LOAD_RATIO = 1;    // AAR Page 2: Acute:Chronic Load Ratio + 0.8..1.3 Gauge + Acute/Chronic
-    public static const SUMMARY_LOAD_RECOVERY = 2; // AAR Page 3: Exercise Load, Training Effect, Recovery & Calories
-    public static const SUMMARY_CARDIO_ELEV = 3;   // AAR Page 4: Avg HR, Max HR, Ascent & Descent
-    public static const SUMMARY_PAGE_COUNT = 4;
+    public static const SUMMARY_TOTALS = 0;      // AAR Page 1/3: Native Distance, Timer, Avg Pace & Steps
+    public static const SUMMARY_EFFORT = 1;      // AAR Page 2/3: Native Firstbeat Training Effect + Recovery Time & Calories
+    public static const SUMMARY_CARDIO_ELEV = 2; // AAR Page 3/3: Recorded HR Curve + Native Avg/Max HR, Ascent & Descent
+    public static const SUMMARY_PAGE_COUNT = 3;
 
     private const FIT_FIELD_STEPS_ID = 0;
-    private const FIT_FIELD_STRAP_HR_ID = 1;
     private const FIT_FIELD_HRV_ID = 2;
-    private const FIT_FIELD_RESP_ID = 3;
 
     public var hrm as HrmManager;
     public var zones as ZoneTracker;
@@ -52,7 +55,6 @@ class WorkoutSession {
     public var elevSeries as FullSeriesBuffer;
     public var stepTracker as StepSegmentTracker;
     public var cardio as CardioRespEngine;
-    public var loadEngine as LoadHistoryEngine;
 
     private var mUiTimer as Timer.Timer;
     private var mMode as Number = MODE_WALK;
@@ -66,9 +68,7 @@ class WorkoutSession {
 
     private var mSession as ActivityRecording.Session? = null;
     private var mFitStepsField as FitContributor.Field? = null;
-    private var mFitStrapHrField as FitContributor.Field? = null;
     private var mFitHrvField as FitContributor.Field? = null;
-    private var mFitRespField as FitContributor.Field? = null;
     private var mHighRateListenerActive as Boolean = false;
 
     // Live GPS & Location state
@@ -80,7 +80,7 @@ class WorkoutSession {
     private var mSolarCache as Dictionary? = null;
     private var mSolarMinuteKey as Number = -1;
 
-    // Live workout counters & summary snapshot
+    // Live workout counters & summary snapshot (strictly nullable / -1 when unavailable, NEVER fake 0!)
     private var mActiveSeconds as Number = 0;
     private var mSystemHr as Number? = null;
     private var mLastSystemHrMs as Number? = null;
@@ -90,23 +90,17 @@ class WorkoutSession {
     private var mLapCount as Number = 0;
     private var mLapBannerAtMs as Number? = null;
 
-    private var mSavedSummaryDistM as Float = 0.0f;
+    private var mSavedSummaryDistM as Float? = null;
     private var mSavedSummaryTimerMs as Number = 0;
     private var mSavedSummaryAvgSpd as Float = 0.0f;
-    private var mSavedSummarySteps as Number = 0;
-    private var mSavedSummaryCalories as Number = 0;
+    private var mSavedSummarySteps as Number? = null;
+    private var mSavedSummaryCalories as Number = -1;
     private var mSavedSummaryAvgHr as Number = 0;
     private var mSavedSummaryMaxHr as Number = 0;
-    private var mSavedSummaryAscentM as Number = 0;
-    private var mSavedSummaryDescentM as Number = 0;
+    private var mSavedSummaryAscentM as Number = -1;
+    private var mSavedSummaryDescentM as Number = -1;
     private var mSavedSummaryTe as Float = -1.0f;
     private var mSavedSummaryRecHrs as Number = -1;
-    private var mSavedWorkoutLoad as Number = 0;
-    private var mSavedAcuteLoad as Number = 0;
-    private var mSavedChronicLoad as Number = 0;
-    private var mSavedAcwr as Float = 1.0f;
-    private var mSavedLoadStatus as Number = LoadHistoryEngine.STATUS_OPTIMAL;
-    private var mSavedStrapPct as Number = 100;
 
     public function initialize() {
         hrm = new HrmManager();
@@ -115,14 +109,18 @@ class WorkoutSession {
         elevSeries = new FullSeriesBuffer();
         stepTracker = new StepSegmentTracker();
         cardio = new CardioRespEngine();
-        loadEngine = new LoadHistoryEngine();
-        hrm.attachCardioEngine(cardio);
         mUiTimer = new Timer.Timer();
 
         loadPreferences();
     }
 
     private function loadPreferences() as Void {
+        // Purge legacy estimated load-history tables from device storage permanently.
+        try {
+            Application.Storage.deleteValue("loadHistV1");
+            Application.Storage.deleteValue("loadHistV2");
+        } catch (ePurge) {
+        }
         try {
             var savedMode = Application.Storage.getValue("sportMode");
             if (savedMode instanceof Number && (savedMode == MODE_WALK || savedMode == MODE_HIKE)) {
@@ -137,6 +135,17 @@ class WorkoutSession {
             }
         } catch (e) {
         }
+    }
+
+    // Standard Garmin Firstbeat Aerobic Training Effect (0.0 .. 5.0) band labels.
+    public static function teBenefitLabel(teVal as Float) as String {
+        if (teVal < 0.0f) { return "UNAVAILABLE"; }
+        if (teVal < 1.0f) { return "RECOVERY"; }
+        if (teVal < 2.0f) { return "MINOR"; }
+        if (teVal < 3.0f) { return "MAINTAINING"; }
+        if (teVal < 4.0f) { return "IMPROVING"; }
+        if (teVal < 4.95f) { return "HIGH IMPACT"; }
+        return "OVERREACH";
     }
 
     public function startAppServices() as Void {
@@ -265,9 +274,6 @@ class WorkoutSession {
             }
         }
 
-        // Also poll Sensor.getInfo() directly so Pre-Start Lobby immediately reflects Garmin's
-        // native Sensor HR even before ActivityRecording.createSession() is started, and expire
-        // stale samples after 6s so off-skin null readings never freeze on an old BPM.
         if (mLastSystemHrMs == null || Fmt.elapsedMs(nowMs, mLastSystemHrMs) > 1500) {
             try {
                 var si = Sensor.getInfo();
@@ -300,51 +306,38 @@ class WorkoutSession {
         var curAltM = (ai != null) ? ai.altitude : null;
         var curSpdMps = (ai != null) ? ai.currentSpeed : null;
 
-        cardio.onSecondTick(
-            nowMs,
-            mPhase == PHASE_LOBBY,
-            mPhase == PHASE_ACTIVE,
-            hrm.isConnected(),
-            effHr,
-            sysResp,
-            cadSpm,
-            curDistM,
-            curAltM,
-            curSpdMps
-        );
-
         if (mPhase == PHASE_ACTIVE) {
             mActiveSeconds += 1;
-            var hr = effHr;
             var rawSteps = readRawDailySteps();
-            var distM = curDistM;
-            var altM = curAltM;
+            var deltaDistM = stepTracker.onActiveTick(rawSteps, curDistM, curAltM, mActiveSeconds);
 
-            var deltaDistM = stepTracker.onActiveTick(rawSteps, distM, altM, mActiveSeconds);
-            zones.recordTick(hr, 1, deltaDistM);
-            loadEngine.recordActiveSecond(hr, hrm.isConnected(), cardio.slopeMultiplier());
-            hrSeries.pushSecond(hr);
-            elevSeries.pushSecond((altM != null) ? Fmt.round(altM) : null);
+            cardio.onSecondTick(
+                nowMs,
+                true,
+                hrm.isConnected(),
+                effHr,
+                sysResp,
+                cadSpm,
+                stepTracker.gradePercent(),
+                curSpdMps
+            );
 
-            if (hr != null && hr > 0) {
-                mAvgHrSum += hr;
+            zones.recordTick(effHr, 1, deltaDistM);
+            hrSeries.pushSecond(effHr);
+            elevSeries.pushSecond((curAltM != null) ? Fmt.round(curAltM) : null);
+
+            if (effHr != null && effHr > 0) {
+                mAvgHrSum += effHr;
                 mAvgHrCount += 1;
-                if (hr > mMaxHr) {
-                    mMaxHr = hr;
+                if (effHr > mMaxHr) {
+                    mMaxHr = effHr;
                 }
             }
 
-            // Write live FIT developer fields
-            if (mFitStepsField != null) {
+            // Write only real, non-redundant FIT developer fields when genuinely observed
+            if (mFitStepsField != null && stepTracker.hasSteps()) {
                 try {
                     mFitStepsField.setData(stepTracker.totalSteps());
-                } catch (e) {
-                }
-            }
-            var strapOnly = hrm.strapBpm();
-            if (mFitStrapHrField != null && strapOnly != null) {
-                try {
-                    mFitStrapHrField.setData(strapOnly);
                 } catch (e) {
                 }
             }
@@ -355,13 +348,17 @@ class WorkoutSession {
                 } catch (e) {
                 }
             }
-            var liveBr = cardio.breathingRateBrpm();
-            if (mFitRespField != null && liveBr != null) {
-                try {
-                    mFitRespField.setData(liveBr);
-                } catch (e) {
-                }
-            }
+        } else {
+            cardio.onSecondTick(
+                nowMs,
+                false,
+                hrm.isConnected(),
+                effHr,
+                sysResp,
+                cadSpm,
+                null,
+                curSpdMps
+            );
         }
 
         refreshSolarIfNeeded();
@@ -506,10 +503,6 @@ class WorkoutSession {
             && Fmt.elapsedMs(System.getTimer(), mArmWristStartAtMs) <= 10000;
     }
 
-    // Handles pressing START in the Pre-Start Lobby:
-    //   - If HRM 600 is connected: starts recording immediately.
-    //   - If HRM 600 is NOT connected: first press vibrates and arms a 10s confirmation
-    //     banner ("NO HRM STRAP — Press START again for Wrist HR, or Tap Top to Reconnect").
     public function requestStartFromLobby() as Void {
         if (mPhase != PHASE_LOBBY) {
             return;
@@ -542,9 +535,7 @@ class WorkoutSession {
         hrSeries.reset();
         elevSeries.reset();
         stepTracker.reset();
-        var zThresh = zones.thresholds();
-        cardio.resetForNewWorkout(zThresh[0], zThresh[5]);
-        loadEngine.resetForNewWorkout(zThresh[0], zThresh[5]);
+        cardio.resetForNewWorkout();
         mActiveSeconds = 0;
         mAvgHrSum = 0;
         mAvgHrCount = 0;
@@ -572,7 +563,7 @@ class WorkoutSession {
         }
 
         var ai = Activity.getActivityInfo();
-        var initDist = (ai != null) ? ai.elapsedDistance : 0.0f;
+        var initDist = (ai != null) ? ai.elapsedDistance : null;
         stepTracker.onStartOrResume(readRawDailySteps(), initDist);
         mPhase = PHASE_ACTIVE;
 
@@ -593,9 +584,7 @@ class WorkoutSession {
 
     private function setupFitFields(session as ActivityRecording.Session) as Void {
         mFitStepsField = null;
-        mFitStrapHrField = null;
         mFitHrvField = null;
-        mFitRespField = null;
         if (!(Toybox has :FitContributor)) {
             return;
         }
@@ -613,19 +602,6 @@ class WorkoutSession {
             mFitStepsField = null;
         }
         try {
-            mFitStrapHrField = session.createField(
-                WatchUi.loadResource(Rez.Strings.FitStrapHrLabel) as String,
-                FIT_FIELD_STRAP_HR_ID,
-                FitContributor.DATA_TYPE_UINT8,
-                {
-                    :mesgType => FitContributor.MESG_TYPE_RECORD,
-                    :units => WatchUi.loadResource(Rez.Strings.FitStrapHrUnits) as String
-                }
-            );
-        } catch (e) {
-            mFitStrapHrField = null;
-        }
-        try {
             mFitHrvField = session.createField(
                 WatchUi.loadResource(Rez.Strings.FitHrvLabel) as String,
                 FIT_FIELD_HRV_ID,
@@ -637,19 +613,6 @@ class WorkoutSession {
             );
         } catch (e) {
             mFitHrvField = null;
-        }
-        try {
-            mFitRespField = session.createField(
-                WatchUi.loadResource(Rez.Strings.FitRespLabel) as String,
-                FIT_FIELD_RESP_ID,
-                FitContributor.DATA_TYPE_UINT8,
-                {
-                    :mesgType => FitContributor.MESG_TYPE_RECORD,
-                    :units => WatchUi.loadResource(Rez.Strings.FitRespUnits) as String
-                }
-            );
-        } catch (e) {
-            mFitRespField = null;
         }
     }
 
@@ -726,11 +689,11 @@ class WorkoutSession {
 
     public function saveSession() as Void {
         var preAi = activityInfo();
-        mSavedSummarySteps = stepTracker.totalSteps();
+        mSavedSummarySteps = stepTracker.stepsOrNull();
 
-        if (mFitStepsField != null) {
+        if (mFitStepsField != null && mSavedSummarySteps != null) {
             try {
-                mFitStepsField.setData(mSavedSummarySteps);
+                mFitStepsField.setData(mSavedSummarySteps as Number);
             } catch (e) {
             }
         }
@@ -750,7 +713,7 @@ class WorkoutSession {
         var rawDist = (stopAi != null && stopAi.elapsedDistance != null)
             ? stopAi.elapsedDistance
             : ((preAi != null) ? preAi.elapsedDistance : null);
-        mSavedSummaryDistM = (rawDist != null) ? (rawDist as Float) : 0.0f;
+        mSavedSummaryDistM = (rawDist != null && (rawDist as Float) >= 0.0f) ? (rawDist as Float) : null;
 
         var rawTimer = (stopAi != null && stopAi.timerTime != null)
             ? stopAi.timerTime
@@ -763,8 +726,8 @@ class WorkoutSession {
             : ((preAi != null) ? preAi.averageSpeed : null);
         if (rawAvgSpd != null && (rawAvgSpd as Float) > 0.05f) {
             mSavedSummaryAvgSpd = rawAvgSpd as Float;
-        } else if (durSec > 0 && mSavedSummaryDistM > 0.0f) {
-            mSavedSummaryAvgSpd = mSavedSummaryDistM / durSec.toFloat();
+        } else if (durSec > 0 && mSavedSummaryDistM != null && (mSavedSummaryDistM as Float) > 0.0f) {
+            mSavedSummaryAvgSpd = (mSavedSummaryDistM as Float) / durSec.toFloat();
         } else {
             mSavedSummaryAvgSpd = 0.0f;
         }
@@ -772,7 +735,7 @@ class WorkoutSession {
         var rawCal = (stopAi != null && stopAi.calories != null)
             ? stopAi.calories
             : ((preAi != null) ? preAi.calories : null);
-        mSavedSummaryCalories = (rawCal != null) ? (rawCal as Number) : 0;
+        mSavedSummaryCalories = (rawCal != null && (rawCal as Number) >= 0) ? (rawCal as Number) : -1;
 
         var fitAvgHr = (stopAi != null && stopAi.averageHeartRate != null && (stopAi.averageHeartRate as Number) > 0)
             ? stopAi.averageHeartRate
@@ -790,8 +753,12 @@ class WorkoutSession {
         var rawDesc = (stopAi != null && stopAi.totalDescent != null)
             ? stopAi.totalDescent
             : ((preAi != null) ? preAi.totalDescent : null);
-        mSavedSummaryAscentM = (rawAsc != null) ? Fmt.round((rawAsc as Numeric).toFloat()) : 0;
-        mSavedSummaryDescentM = (rawDesc != null) ? Fmt.round((rawDesc as Numeric).toFloat()) : 0;
+        mSavedSummaryAscentM = (rawAsc != null && (rawAsc as Numeric).toFloat() >= 0.0f)
+            ? Fmt.round((rawAsc as Numeric).toFloat())
+            : -1;
+        mSavedSummaryDescentM = (rawDesc != null && (rawDesc as Numeric).toFloat() >= 0.0f)
+            ? Fmt.round((rawDesc as Numeric).toFloat())
+            : -1;
 
         var rawTe = (ai != null && ai.trainingEffect != null)
             ? ai.trainingEffect
@@ -806,7 +773,7 @@ class WorkoutSession {
             mSession = null;
         }
 
-        // Re-check post-save Firstbeat Training Effect and Recovery Time hours
+        // Re-check post-save native Firstbeat Training Effect and Recovery Time hours
         var postAi = Activity.getActivityInfo();
         if (postAi != null && postAi.trainingEffect != null && (postAi.trainingEffect as Float) > mSavedSummaryTe) {
             mSavedSummaryTe = postAi.trainingEffect as Float;
@@ -820,24 +787,8 @@ class WorkoutSession {
         } catch (e) {
         }
 
-        var loadRep = loadEngine.finalizeAndRecordWorkout(
-            Time.now().value(),
-            System.getClockTime().timeZoneOffset,
-            (mSavedSummaryTe >= 0.0f) ? mSavedSummaryTe : null,
-            durSec,
-            true
-        );
-        mSavedWorkoutLoad = loadRep[:workoutLoad] as Number;
-        mSavedAcuteLoad = loadRep[:acuteLoad] as Number;
-        mSavedChronicLoad = loadRep[:chronicLoad] as Number;
-        mSavedAcwr = loadRep[:acwr] as Float;
-        mSavedLoadStatus = loadRep[:status] as Number;
-        mSavedStrapPct = loadRep[:strapPct] as Number;
-
         mFitStepsField = null;
-        mFitStrapHrField = null;
         mFitHrvField = null;
-        mFitRespField = null;
         stepTracker.onPause();
         mSummaryPage = SUMMARY_TOTALS;
         mPhase = PHASE_SAVED;
@@ -856,9 +807,7 @@ class WorkoutSession {
             mSession = null;
         }
         mFitStepsField = null;
-        mFitStrapHrField = null;
         mFitHrvField = null;
-        mFitRespField = null;
         returnToLobby();
     }
 
@@ -882,7 +831,6 @@ class WorkoutSession {
     }
 
     // Single-source-of-truth live BPM matching Garmin's native ActivityRecording .FIT stream.
-    // Falls back to HrmManager's direct packet BPM only in unit-test environments without Activity.Info.
     public function effectiveHeartRate() as Number? {
         var ai = activityInfo();
         if (ai != null && ai.currentHeartRate != null && (ai.currentHeartRate as Number) > 0) {
@@ -943,12 +891,13 @@ class WorkoutSession {
         return resolveSessionHrStats(null, fitMax, mAvgHrSum, mAvgHrCount, mMaxHr)[1];
     }
 
+    // Strictly returns null ("--") whenever Garmin's Activity.Info.calories is null (never fake 0!).
     public function liveCaloriesValue() as Number? {
         var ai = activityInfo();
         if (ai != null && ai.calories != null && (ai.calories as Number) >= 0) {
             return ai.calories as Number;
         }
-        return (mPhase == PHASE_ACTIVE || mPhase == PHASE_PAUSED) ? 0 : null;
+        return null;
     }
 
     public function gpsQuality() as Position.Quality {
@@ -984,13 +933,7 @@ class WorkoutSession {
             :ascentM => mSavedSummaryAscentM,
             :descentM => mSavedSummaryDescentM,
             :te => mSavedSummaryTe,
-            :recHrs => mSavedSummaryRecHrs,
-            :workoutLoad => mSavedWorkoutLoad,
-            :acuteLoad => mSavedAcuteLoad,
-            :chronicLoad => mSavedChronicLoad,
-            :acwr => mSavedAcwr,
-            :loadStatus => mSavedLoadStatus,
-            :strapPct => mSavedStrapPct
+            :recHrs => mSavedSummaryRecHrs
         };
     }
 }
