@@ -36,9 +36,13 @@ for (const file of mcFiles) {
         if (/\bm(?!SavedSummaryTimerMs\b)[A-Za-z0-9]*Ms\b\s*(?:=\s*-\d+|[<>]=?\s*0|[=!]==?\s*-1)/.test(stripped)) {
             throw new Error(`Signed 32-bit timer sentinel bug in ${file}:${idx + 1}: ${line.trim()}`);
         }
+        // Guard against Connect IQ radio calls that hijack Garmin's native Toybox.Sensor / .FIT HR link:
+        if (/\bBluetoothLowEnergy\.pairDevice\s*\(/.test(stripped) || /\bextends\s+Ant\.GenericChannel\b/.test(stripped)) {
+            throw new Error(`Native .FIT sensor hijack call in ${file}:${idx + 1}: ${line.trim()}`);
+        }
     });
 }
-console.log(`[PASS] String .equals() & 32-bit wraparound-safe timer audit across ${mcFiles.length} Monkey C modules`);
+console.log(`[PASS] String .equals(), 32-bit timer, & zero-hijack native .FIT radio audit across ${mcFiles.length} Monkey C modules`);
 
 // 2. Verify icons24.fnt uses grayscale alphaChnl=1 and compiled .mbc has 4-level AA
 const fntText = fs.readFileSync(path.join(ROOT, "resources", "fonts", "icons24.fnt"), "utf8");

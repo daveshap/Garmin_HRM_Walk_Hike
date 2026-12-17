@@ -83,6 +83,7 @@ class WorkoutSession {
     // Live workout counters & summary snapshot
     private var mActiveSeconds as Number = 0;
     private var mSystemHr as Number? = null;
+    private var mLastSystemHrMs as Number? = null;
     private var mAvgHrSum as Number = 0;
     private var mAvgHrCount as Number = 0;
     private var mMaxHr as Number = 0;
@@ -214,6 +215,7 @@ class WorkoutSession {
     public function onSensorEvent(info as Sensor.Info) as Void {
         if (info.heartRate != null && info.heartRate > 0) {
             mSystemHr = info.heartRate;
+            mLastSystemHrMs = System.getTimer();
         }
     }
 
@@ -249,6 +251,7 @@ class WorkoutSession {
         if (ai != null) {
             if (ai.currentHeartRate != null && ai.currentHeartRate > 0) {
                 mSystemHr = ai.currentHeartRate;
+                mLastSystemHrMs = nowMs;
             }
             if (ai.currentLocationAccuracy != null && ai.currentLocationAccuracy > mGpsQuality) {
                 mGpsQuality = ai.currentLocationAccuracy;
@@ -262,8 +265,29 @@ class WorkoutSession {
             }
         }
 
+        // Also poll Sensor.getInfo() directly so Pre-Start Lobby immediately reflects Garmin's
+        // native Sensor HR even before ActivityRecording.createSession() is started, and expire
+        // stale samples after 6s so off-skin null readings never freeze on an old BPM.
+        if (mLastSystemHrMs == null || Fmt.elapsedMs(nowMs, mLastSystemHrMs) > 1500) {
+            try {
+                var si = Sensor.getInfo();
+                if (si != null && si.heartRate != null && (si.heartRate as Number) > 0) {
+                    mSystemHr = si.heartRate;
+                    mLastSystemHrMs = nowMs;
+                }
+            } catch (e) {
+            }
+        }
+        if (mLastSystemHrMs == null || Fmt.elapsedMs(nowMs, mLastSystemHrMs) > 6000) {
+            mSystemHr = null;
+        }
+
         var isWorkoutActive = (mPhase == PHASE_ACTIVE);
         hrm.onSecondTickWithHr(nowMs, isWorkoutActive || mPhase == PHASE_PAUSED, mSystemHr);
+        if (hrm.consumeBeatListenerRefreshNeeded()) {
+            unregisterBeatIntervalListener();
+            registerBeatIntervalListener();
+        }
 
         if (mArmWristStartAtMs != null && Fmt.elapsedMs(nowMs, mArmWristStartAtMs) > 10000) {
             mArmWristStartAtMs = null;
@@ -701,24 +725,8 @@ class WorkoutSession {
     }
 
     public function saveSession() as Void {
-        var ai = activityInfo();
-        mSavedSummaryDistM = (ai != null && ai.elapsedDistance != null) ? (ai.elapsedDistance as Float) : 0.0f;
-        mSavedSummaryTimerMs = (ai != null && ai.timerTime != null) ? (ai.timerTime as Number) : (mActiveSeconds * 1000);
-        var durSec = (mSavedSummaryTimerMs > 0) ? (mSavedSummaryTimerMs / 1000).toNumber() : mActiveSeconds;
-        if (ai != null && ai.averageSpeed != null && (ai.averageSpeed as Float) > 0.05f) {
-            mSavedSummaryAvgSpd = ai.averageSpeed as Float;
-        } else if (durSec > 0 && mSavedSummaryDistM > 0.0f) {
-            mSavedSummaryAvgSpd = mSavedSummaryDistM / durSec.toFloat();
-        } else {
-            mSavedSummaryAvgSpd = 0.0f;
-        }
+        var preAi = activityInfo();
         mSavedSummarySteps = stepTracker.totalSteps();
-        mSavedSummaryCalories = (ai != null && ai.calories != null) ? (ai.calories as Number) : 0;
-        mSavedSummaryAvgHr = averageHeartRateValue();
-        mSavedSummaryMaxHr = maxHeartRateValue();
-        mSavedSummaryAscentM = (ai != null && ai.totalAscent != null) ? (ai.totalAscent as Number) : 0;
-        mSavedSummaryDescentM = (ai != null && ai.totalDescent != null) ? (ai.totalDescent as Number) : 0;
-        mSavedSummaryTe = (ai != null && ai.trainingEffect != null) ? (ai.trainingEffect as Float) : -1.0f;
 
         if (mFitStepsField != null) {
             try {
@@ -726,11 +734,72 @@ class WorkoutSession {
             } catch (e) {
             }
         }
+
+        // Stop recording first so Garmin's native .FIT session finalizes summary statistics
+        // (averageHeartRate, maxHeartRate, trainingEffect, calories, ascent/descent) before snapshot.
+        if (mSession != null && mSession.isRecording()) {
+            try {
+                mSession.stop();
+            } catch (e) {
+            }
+        }
+
+        var stopAi = activityInfo();
+        var ai = (stopAi != null) ? stopAi : preAi;
+
+        var rawDist = (stopAi != null && stopAi.elapsedDistance != null)
+            ? stopAi.elapsedDistance
+            : ((preAi != null) ? preAi.elapsedDistance : null);
+        mSavedSummaryDistM = (rawDist != null) ? (rawDist as Float) : 0.0f;
+
+        var rawTimer = (stopAi != null && stopAi.timerTime != null)
+            ? stopAi.timerTime
+            : ((preAi != null) ? preAi.timerTime : null);
+        mSavedSummaryTimerMs = (rawTimer != null) ? (rawTimer as Number) : (mActiveSeconds * 1000);
+
+        var durSec = (mSavedSummaryTimerMs > 0) ? (mSavedSummaryTimerMs / 1000).toNumber() : mActiveSeconds;
+        var rawAvgSpd = (stopAi != null && stopAi.averageSpeed != null)
+            ? stopAi.averageSpeed
+            : ((preAi != null) ? preAi.averageSpeed : null);
+        if (rawAvgSpd != null && (rawAvgSpd as Float) > 0.05f) {
+            mSavedSummaryAvgSpd = rawAvgSpd as Float;
+        } else if (durSec > 0 && mSavedSummaryDistM > 0.0f) {
+            mSavedSummaryAvgSpd = mSavedSummaryDistM / durSec.toFloat();
+        } else {
+            mSavedSummaryAvgSpd = 0.0f;
+        }
+
+        var rawCal = (stopAi != null && stopAi.calories != null)
+            ? stopAi.calories
+            : ((preAi != null) ? preAi.calories : null);
+        mSavedSummaryCalories = (rawCal != null) ? (rawCal as Number) : 0;
+
+        var fitAvgHr = (stopAi != null && stopAi.averageHeartRate != null && (stopAi.averageHeartRate as Number) > 0)
+            ? stopAi.averageHeartRate
+            : ((preAi != null) ? preAi.averageHeartRate : null);
+        var fitMaxHr = (stopAi != null && stopAi.maxHeartRate != null && (stopAi.maxHeartRate as Number) > 0)
+            ? stopAi.maxHeartRate
+            : ((preAi != null) ? preAi.maxHeartRate : null);
+        var hrStats = resolveSessionHrStats(fitAvgHr, fitMaxHr, mAvgHrSum, mAvgHrCount, mMaxHr);
+        mSavedSummaryAvgHr = hrStats[0];
+        mSavedSummaryMaxHr = hrStats[1];
+
+        var rawAsc = (stopAi != null && stopAi.totalAscent != null)
+            ? stopAi.totalAscent
+            : ((preAi != null) ? preAi.totalAscent : null);
+        var rawDesc = (stopAi != null && stopAi.totalDescent != null)
+            ? stopAi.totalDescent
+            : ((preAi != null) ? preAi.totalDescent : null);
+        mSavedSummaryAscentM = (rawAsc != null) ? Fmt.round((rawAsc as Numeric).toFloat()) : 0;
+        mSavedSummaryDescentM = (rawDesc != null) ? Fmt.round((rawDesc as Numeric).toFloat()) : 0;
+
+        var rawTe = (ai != null && ai.trainingEffect != null)
+            ? ai.trainingEffect
+            : ((preAi != null) ? preAi.trainingEffect : null);
+        mSavedSummaryTe = (rawTe != null) ? (rawTe as Float) : -1.0f;
+
         if (mSession != null) {
             try {
-                if (mSession.isRecording()) {
-                    mSession.stop();
-                }
                 mSession.save();
             } catch (e) {
             }
@@ -739,7 +808,7 @@ class WorkoutSession {
 
         // Re-check post-save Firstbeat Training Effect and Recovery Time hours
         var postAi = Activity.getActivityInfo();
-        if (mSavedSummaryTe < 0.0f && postAi != null && postAi.trainingEffect != null) {
+        if (postAi != null && postAi.trainingEffect != null && (postAi.trainingEffect as Float) > mSavedSummaryTe) {
             mSavedSummaryTe = postAi.trainingEffect as Float;
         }
         mSavedSummaryRecHrs = -1;
@@ -812,44 +881,74 @@ class WorkoutSession {
         return Activity.getActivityInfo();
     }
 
-    // Prioritizes packet-verified external HRM strap BPM when connected; falls back to watch OHR.
+    // Single-source-of-truth live BPM matching Garmin's native ActivityRecording .FIT stream.
+    // Falls back to HrmManager's direct packet BPM only in unit-test environments without Activity.Info.
     public function effectiveHeartRate() as Number? {
+        var ai = activityInfo();
+        if (ai != null && ai.currentHeartRate != null && (ai.currentHeartRate as Number) > 0) {
+            return ai.currentHeartRate;
+        }
+        if (mSystemHr != null && (mSystemHr as Number) > 0) {
+            return mSystemHr;
+        }
         var strap = hrm.strapBpm();
         if (strap != null && strap > 0) {
             return strap;
         }
-        var ai = activityInfo();
-        if (ai != null && ai.currentHeartRate != null && ai.currentHeartRate > 0) {
-            return ai.currentHeartRate;
-        }
-        return mSystemHr;
+        return null;
     }
 
     public function systemHeartRate() as Number? {
         var ai = activityInfo();
-        if (ai != null && ai.currentHeartRate != null && ai.currentHeartRate > 0) {
+        if (ai != null && ai.currentHeartRate != null && (ai.currentHeartRate as Number) > 0) {
             return ai.currentHeartRate;
         }
         return mSystemHr;
     }
 
+    // Resolves [avgHr, maxHr] strictly favoring Garmin's native .FIT session values whenever
+    // non-zero so on-watch summary numbers match Garmin Connect 1-to-1.
+    public static function resolveSessionHrStats(
+        fitAvgHr as Number?,
+        fitMaxHr as Number?,
+        fallbackAvgSum as Number,
+        fallbackAvgCount as Number,
+        fallbackMaxHr as Number
+    ) as Array<Number> {
+        var avg = 0;
+        if (fitAvgHr != null && (fitAvgHr as Number) > 0) {
+            avg = fitAvgHr as Number;
+        } else if (fallbackAvgCount > 0) {
+            avg = Fmt.round(fallbackAvgSum.toFloat() / fallbackAvgCount.toFloat());
+        }
+
+        var mx = 0;
+        if (fitMaxHr != null && (fitMaxHr as Number) > 0) {
+            mx = fitMaxHr as Number;
+        } else if (fallbackMaxHr > 0) {
+            mx = fallbackMaxHr;
+        }
+        return [avg, mx] as Array<Number>;
+    }
+
     public function averageHeartRateValue() as Number {
         var ai = activityInfo();
-        if (ai != null && ai.averageHeartRate != null && ai.averageHeartRate > 0) {
-            return ai.averageHeartRate;
-        }
-        if (mAvgHrCount > 0) {
-            return Fmt.round(mAvgHrSum.toFloat() / mAvgHrCount.toFloat());
-        }
-        return 0;
+        var fitAvg = (ai != null) ? ai.averageHeartRate : null;
+        return resolveSessionHrStats(fitAvg, null, mAvgHrSum, mAvgHrCount, mMaxHr)[0];
     }
 
     public function maxHeartRateValue() as Number {
         var ai = activityInfo();
-        if (ai != null && ai.maxHeartRate != null && ai.maxHeartRate > mMaxHr) {
-            return ai.maxHeartRate;
+        var fitMax = (ai != null) ? ai.maxHeartRate : null;
+        return resolveSessionHrStats(null, fitMax, mAvgHrSum, mAvgHrCount, mMaxHr)[1];
+    }
+
+    public function liveCaloriesValue() as Number? {
+        var ai = activityInfo();
+        if (ai != null && ai.calories != null && (ai.calories as Number) >= 0) {
+            return ai.calories as Number;
         }
-        return mMaxHr;
+        return (mPhase == PHASE_ACTIVE || mPhase == PHASE_PAUSED) ? 0 : null;
     }
 
     public function gpsQuality() as Position.Quality {

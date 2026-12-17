@@ -507,6 +507,9 @@ class CardioRespEngine {
         mStrapActive = strapConnected;
         mLiveHr = hrBpm;
         mLiveCadenceSpm = (cadenceSpm != null && cadenceSpm > 0) ? cadenceSpm : 0;
+        if (!strapConnected) {
+            mConsecutivePairs = false;
+        }
 
         var rrFresh = strapConnected
             && (mLastAnyRrAtMs != null)

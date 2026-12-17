@@ -138,3 +138,73 @@ GARMIN HRM WALK / HIKE — ENGINEERING & VALIDATION LOG (2026-12-16)
       labeled emerald sweet-spot corridor gauge, over standalone `ACUTE · 7D` and `CHRONIC · AVG` loads.
     * Page 3 (`LOAD & RECOVERY`): `EXER LOAD`, `TRAIN EFFECT`, `RECOVERY`, `CALORIES`.
     * Page 4 (`CARDIO & CLIMB`): `AVG HR`, `MAX HR`, `ASCENT · FT`, `DESCENT · FT` (all muted-grey headers).
+
+
+5. DEEP-DIVE TELEMETRY & .FIT RECORDING AUDIT AFTER REAL-WORLD HIKE TEST #2 (SPLIT-BRAIN FIX & EPOC CALIBRATION)
+--------------------------------------------------------------------------------------------------------
+- Field Symptom Reported After 1-Mile Hike Test:
+  - Recording the exact same 1-mile neighborhood walk in **HIKE** mode produced **Exercise Load = `2`**
+    and **`0` Recovery Time** with **wrong Max HR** inside Garmin Connect (compared to **Exercise Load = `8`**
+    on earlier Walk #1), whereas our app's on-watch After-Action Report showed **Exercise Load `15+`**
+    and a higher **Max HR**.
+
+- Root Causes Uncovered:
+  1. **Connect IQ Radio Hijack Split-Brain (`HrmManager.mc` stealing the HRM 600 from Garmin's `.FIT` Recorder):**
+     - Garmin's `ActivityRecording.Session` and Firstbeat Analytics (Exercise Load / Peak EPOC, Training Effect,
+       Recovery Time, `.FIT` Max HR, and `.FIT` Avg HR) ONLY consume Garmin's native OS `Toybox.Sensor`
+       (`SENSOR_HEARTRATE`) pipeline; `FitContributor` developer fields only render supplementary charts.
+     - `mBlePassiveOnly` previously reset to `false` on every app launch, causing `HrmManager` to open
+       a raw `Ant.GenericChannel` (Device Type `120`) at `t = 0` (including immediately inside the `1s`
+       `Sensor.disableSensorType(SENSOR_HEARTRATE)` gap during `reconnectNow()`) and call
+       `BluetoothLowEnergy.pairDevice(bestResult)` at `t = 4s`.
+     - On Walk #1, Garmin's native OS connected over Open BLE *first*, kicking our duplicate `pairDevice()`
+       handle (`< 3` packets) into Tier 3 passive BLE mode—so Garmin's `.FIT` file recorded real chest-strap
+       HR + R-R and scored **Exercise Load = `8`**.
+     - On Hike #2, Connect IQ's `pairDevice()` won the race and grabbed the FR965 Bluetooth controller's
+       single BLE central ACL connection to the HRM 600's MAC address *before* Garmin's native `Sensor`
+       stack connected. Locked out of the paired HRM 600, Garmin's `.FIT` recorder silently fell back to
+       laggy/cold wrist optical HR (low Max HR, Exercise Load = `2`, `0` Recovery Time), while our app UI
+       displayed `hrm.strapBpm()` and `mMaxHr` from our hijacked CIQ BLE GATT socket!
+  2. **Mixed `.FIT` vs. Local HR Getters & Un-Expiring `mSystemHr` (`WorkoutSession.mc`):**
+     - `effectiveHeartRate()` prioritized `hrm.strapBpm()` over `Activity.Info.currentHeartRate`, and
+       `maxHeartRateValue()` returned `mMaxHr` whenever `mMaxHr > ai.maxHeartRate` (even when Garmin's `.FIT`
+       session had a lower `ai.maxHeartRate`), masking the divergence between screen and `.FIT` file.
+     - `mSystemHr` never expired to `null` if `Sensor.Info.heartRate` dropped to `null`, and `HrmManager`
+       could seed a placeholder `70`/`72` BPM on initial beacon arrival before native `Sensor` latched.
+  3. **Missing Firstbeat Sub-Threshold EPOC Clearance & Over-Weighted Low-TE Anchor (`LoadHistoryEngine.mc`):**
+     - Raw `1.45 * Banister TRIMP` integrates linearly from `HRR = 0` without Firstbeat's aerobic
+       clearance (off-kinetics) below `VT1` (`HRR < 0.62`), scoring an `~18.5-min` 1-mile walk at
+       `~108–112 bpm` (`HRR ~ 0.40`) at **`15–17`** instead of Firstbeat's true **`~8`**.
+     - `computeBlendedWorkoutLoad()` ignored `nativeTe < 1.0` and used `10.0 * TE^2.25` (`TE 1.2 -> 15.1`,
+       ~2x Firstbeat's real `TE 1.0–1.2 -> 6.5–8.5` Peak EPOC curve) at only `25%` blend weight.
+
+- Architectural & Mathematical Fixes Implemented:
+  1. **Zero-Hijack Native-First HRM 600 Verifier (`HrmManager.mc` + static ban in `tools/check_walk_hike.js`):**
+     - Permanently removed `BluetoothLowEnergy.pairDevice()` and `HrmAntReceiver` (`Ant.GenericChannel` `120`),
+       and added `releaseAnyLegacyCiqBlePairings()` on startup so Garmin's native `Toybox.Sensor` +
+       `ActivityRecording.Session` ALWAYS owns 100% of the HRM 600 connection undisturbed.
+     - Added `refreshNativeRegisteredHrm()` via `Sensor.getRegisteredSensors(Sensor.SENSOR_HEARTRATE)` to
+       prioritize the exact `:bleAddress` / `.name` paired in native watch settings and refuse false `STRAP`
+       lock if all registered external HRMs are toggled `enabled == false` in watch settings.
+     - Added a `2.0s` uncontested native radio head-start (`NATIVE_CONNECT_HEADSTART_MS = 2000`) on launch and
+       after `Sensor.enableSensorType(SENSOR_HEARTRATE)` in `reconnectNow()`, removed all placeholder BPM
+       values (`70`/`72`), and required live native `Sensor` HR freshness (`<= 8s`) so `STRAP` only illuminates
+       when Garmin's native `.FIT` pipeline is actively receiving HR.
+  2. **100% Unified `.FIT` Session Telemetry (`WorkoutSession.mc` & `CardioRespEngine.mc`):**
+     - `effectiveHeartRate()` reads directly from `Activity.Info.currentHeartRate` / fresh `Sensor.Info.heartRate`
+       (`6s` staleness expiry), `resolveSessionHrStats()` locks `AVG HR` and `MAX HR` strictly to Garmin's
+       finalized `.FIT` session values (`mSession.stop()` called before summary snapshot in `saveSession()`),
+       and `:heartBeatIntervals` listener refreshes automatically after any manual native sensor power-cycle.
+  3. **Firstbeat Sub-Threshold EPOC Clearance & `trainingEffect` Calibration (`LoadHistoryEngine.mc`):**
+     - Added `epocClearanceFactor(hrr)` (`0.34 + 0.66 * ((hrr - 0.20) / 0.42)^2` below `HRR = 0.62`, `1.0` above)
+       and `teToExerciseLoad(te) = 6.5 * te^2.48` (`55%` Firstbeat `Activity.Info.trainingEffect` + `45%` HRR-EPOC
+       across `TE >= 0.10`), plus matching `SPORT_WALKING` / `SPORT_HIKING` historical backfill rates:
+       * `18.5m` 1-mile walk (`~110 bpm`, `TE ~ 1.05`) -> **Exercise Load `7–8`** (matches Garmin Connect = `8`).
+       * `18m` low-HR stroll (`~88 bpm`, `TE ~ 0.60`)  -> **Exercise Load `2`** (matches Garmin Connect = `2`).
+       * `45m` brisk Z2 walk (`~112 bpm`, `TE ~ 2.1`)  -> **Exercise Load `~33`**.
+       * `60m` steep Z3 hike (`~144 bpm`, `+15%`, `TE ~ 3.4`) -> **Exercise Load `~140`**.
+  4. **Verification:**
+     - `node tools/check_walk_hike.js`: `PASS` (including permanent ban on `pairDevice` and `Ant.GenericChannel`).
+     - FR965 simulator unit tests: `23/23 PASS` (`0` warnings, `0` failures).
+     - Release `.prg` (`-r -O 2p -w`, `0` warnings) written to both `bin/Garmin_HRM_Walk_Hike.prg` and
+       `source/Garmin_HRM_Walk_Hike.prg`.

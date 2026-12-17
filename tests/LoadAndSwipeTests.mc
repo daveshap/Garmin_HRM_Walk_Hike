@@ -6,24 +6,102 @@ import Toybox.Test;
 function exerciseLoadScalesRealisticallyFromModerateWalkToSteepHike(logger as Test.Logger) as Boolean {
     var eng = new LoadHistoryEngine();
 
-    // 1. 45-minute moderate walk (HR ~108 bpm, Z1 floor 100, Max HR 186, flat 1.0x slope)
+    // 0a. 1-mile neighborhood walk (~18.5 min = 1110s, chest-strap HR ~110 bpm, flat 1.0x):
+    //     MUST match Garmin Firstbeat's real-world Exercise Load (~8), NEVER 15+!
+    eng.resetForNewWorkout(100, 186);
+    for (var w = 0; w < 1110; w++) {
+        eng.recordActiveSecond(110, true, 1.0f);
+    }
+    var oneMilePureLoad = eng.liveExerciseLoad(null);
+    var oneMileBlendedLoad = eng.liveExerciseLoad(1.30f);
+    Test.assertEqual(oneMilePureLoad >= 6 && oneMilePureLoad <= 10, true);
+    Test.assertEqual(oneMileBlendedLoad >= 6 && oneMileBlendedLoad <= 10, true);
+
+    // 0b. 30-minute morning walk (1800s @ 113 bpm, TE ~1.6, Chronic baseline ~100):
+    //     MUST match Garmin Firstbeat's real-world Exercise Load (~12), NEVER 25!
+    eng.resetForNewWorkout(100, 186);
+    for (var m = 0; m < 1800; m++) {
+        eng.recordActiveSecond(113, true, 1.0f);
+    }
+    var morningPureLoad = eng.liveExerciseLoad(null);
+    var morningBlendedLoad = LoadHistoryEngine.computeBlendedWorkoutLoadWithBaseline(
+        morningPureLoad.toFloat(), 1.60f, 1800, 100.0f
+    );
+    Test.assertEqual(morningPureLoad >= 10 && morningPureLoad <= 15, true);
+    Test.assertEqual(morningBlendedLoad >= 10 && morningBlendedLoad <= 15, true);
+
+    // 0c. Degraded low-HR 1-mile stroll (18 min @ 88 bpm, TE 0.6) -> ~2 Exercise Load
+    eng.resetForNewWorkout(100, 186);
+    for (var d = 0; d < 1080; d++) {
+        eng.recordActiveSecond(88, false, 1.0f);
+    }
+    var lowHrLoad = eng.liveExerciseLoad(0.6f);
+    Test.assertEqual(lowHrLoad >= 1 && lowHrLoad <= 4, true);
+
+    // 1. 45-minute brisk Zone 2 fitness walk (HR ~122 bpm, flat 1.0x slope, TE 2.1) -> ~18..28
     eng.resetForNewWorkout(100, 186);
     for (var s = 0; s < 2700; s++) {
-        eng.recordActiveSecond(108, true, 1.0f);
+        eng.recordActiveSecond(122, true, 1.0f);
     }
     var walkLoad = eng.liveExerciseLoad(2.1f);
-    Test.assertEqual(walkLoad >= 28 && walkLoad <= 65, true);
+    Test.assertEqual(walkLoad >= 17 && walkLoad <= 30, true);
     Test.assertEqual(eng.strapLockPercent(), 100);
 
-    // 2. 60-minute brisk uphill Zone 3 hike (HR ~144 bpm, +15% grade 2.5x slope, TE 3.4)
+    // 2. 60-minute brisk uphill Zone 3 hike (HR ~144 bpm, +15% grade 2.5x slope, TE 3.4) -> ~125..160
     eng.resetForNewWorkout(100, 186);
     for (var k = 0; k < 3600; k++) {
         eng.recordActiveSecond(144, (k < 3240), 2.5f);
     }
     var hikeLoad = eng.liveExerciseLoad(3.4f);
-    Test.assertEqual(hikeLoad >= 115 && hikeLoad <= 185, true);
-    Test.assertEqual(hikeLoad > walkLoad * 2, true);
+    Test.assertEqual(hikeLoad >= 115 && hikeLoad <= 165, true);
+    Test.assertEqual(hikeLoad > walkLoad * 3, true);
     Test.assertEqual(eng.strapLockPercent(), 90);
+
+    return true;
+}
+
+(:test)
+function tenDayAcuteDecayAddsTodayAtOneToOneWeightAndMatchesGarminRatio(logger as Test.Logger) as Boolean {
+    // Baseline ~100/wk (~14/day for days 0..20, slightly more active recent week + today's 12-load walk):
+    var baseDays = new Array<Number>[28];
+    for (var i = 0; i < 21; i++) {
+        baseDays[i] = (i % 2 == 0) ? 16 : 12; // avg 14/day = 98/wk
+    }
+    for (var j = 21; j < 27; j++) {
+        baseDays[j] = 18; // ~126/wk recent week
+    }
+    baseDays[27] = 0;
+    var beforeToday = LoadHistoryEngine.computeAcwrReport(0, baseDays, 100);
+
+    // Adding today's 12-load walk MUST increase Acute Load by +12 (1.00x weight, NEVER 1.75x = +21!)
+    baseDays[27] = 12;
+    var afterToday = LoadHistoryEngine.computeAcwrReport(12, baseDays, 100);
+    var deltaAcute = (afterToday[:acuteLoad] as Number) - (beforeToday[:acuteLoad] as Number);
+    Test.assertEqual(deltaAcute, 12);
+
+    var ac = afterToday[:acuteLoad] as Number;
+    var ch = afterToday[:chronicLoad] as Number;
+    var ratio = afterToday[:acwr] as Float;
+    Test.assertEqual(ac >= 112 && ac <= 128, true);
+    Test.assertEqual(ch >= 95 && ch <= 112, true);
+    Test.assertEqual(ratio >= 1.08f && ratio <= 1.28f, true);
+    Test.assertEqual(afterToday[:status] as Number, LoadHistoryEngine.STATUS_OPTIMAL);
+
+    return true;
+}
+
+(:test)
+function sessionHrStatsStrictlyMatchRecordedFitSessionValues(logger as Test.Logger) as Boolean {
+    // When Garmin's .FIT session provides averageHeartRate (109) and maxHeartRate (124),
+    // resolveSessionHrStats MUST return [109, 124] even if fallbackMaxHr saw a higher local sample (139).
+    var fitBacked = WorkoutSession.resolveSessionHrStats(109, 124, 11500, 100, 139);
+    Test.assertEqual(fitBacked[0], 109);
+    Test.assertEqual(fitBacked[1], 124);
+
+    // When .FIT session HR is null (e.g., unit-test harness without ActivityRecording), falls back cleanly.
+    var fallbackOnly = WorkoutSession.resolveSessionHrStats(null, null, 11000, 100, 128);
+    Test.assertEqual(fallbackOnly[0], 110);
+    Test.assertEqual(fallbackOnly[1], 128);
 
     return true;
 }

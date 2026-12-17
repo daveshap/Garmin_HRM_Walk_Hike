@@ -166,3 +166,35 @@ function hrmManagerHandlesNegativeUptimeAnd32BitWraparoundWithoutThrashOrFreeze(
     Test.assertEqual(mgr.isConnected(), true);
     return true;
 }
+
+(:test)
+function zeroHijackNativeModeDropsIfNativeFitHrStreamStopsAndCyclesBeatListener(logger as Test.Logger) as Boolean {
+    var mgr = new HrmManager();
+    // Permanently operates in zero-hijack passive BLE mode from boot (never calls pairDevice!)
+    Test.assertEqual(mgr.isPassiveBleMode(), true);
+
+    // Lock with live native Sensor HR stream at t = 2000ms
+    mgr.onSecondTickWithHr(2000, true, 112);
+    mgr.onExternalHrPacket(112, "BLE", 0, 2000);
+    Test.assertEqual(mgr.isConnected(), true);
+    Test.assertEqual(mgr.strapBpm(), 112);
+
+    // Native Sensor HR updates to 118 -> strapBpm tracks native .FIT HR 1-to-1
+    mgr.onSecondTickWithHr(5000, true, 118);
+    Test.assertEqual(mgr.isConnected(), true);
+    Test.assertEqual(mgr.strapBpm(), 118);
+
+    // If Garmin's native .FIT Sensor HR goes null for > 8s (NATIVE_HR_FRESH_MS), MUST drop
+    // even inside the 22s passive BLE beacon window so a dead .FIT stream is never masked!
+    mgr.onSecondTickWithHr(14500, true, null);
+    Test.assertEqual(mgr.isConnected(), false);
+    Test.assertEqual(mgr.state(), HrmManager.STATE_DROPPED);
+
+    // Manual reconnect cycles native Sensor and signals WorkoutSession to refresh heartBeatIntervals
+    mgr.reconnectNowAt(15000, false);
+    Test.assertEqual(mgr.consumeBeatListenerRefreshNeeded(), false);
+    mgr.onSecondTickWithHr(16000, true, 116);
+    Test.assertEqual(mgr.consumeBeatListenerRefreshNeeded(), true);
+    Test.assertEqual(mgr.consumeBeatListenerRefreshNeeded(), false);
+    return true;
+}
