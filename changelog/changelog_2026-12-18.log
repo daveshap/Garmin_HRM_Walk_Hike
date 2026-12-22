@@ -1,0 +1,61 @@
+========================================================================================================
+GARMIN HRM WALK / HIKE — ENGINEERING & VALIDATION LOG (2026-12-18)
+========================================================================================================
+
+1. EXTERNAL HRM vs. ONBOARD WRIST OHR ISOLATION, HOTKEY-EXIT FIT SAVE & STRESS/TIMELINE RESEARCH
+--------------------------------------------------------------------------------------------------------
+- Field Symptom Reported:
+  - Compared against Garmin's built-in Walk/Hike profiles (which pause 24/7 Stress immediately upon entry
+    and map external HRM HR onto the timeline), exiting the app left Stress and HR appearing to have
+    recorded continually from wrist optical HR as if no activity was underway.
+
+- Research Findings Across Connect IQ SDK 9.2.0, Garmin Developer Forums & Codebase Audit:
+  1. **Legacy `Sensor.setEnabledSensors([SENSOR_HEARTRATE])` Enables BOTH External Strap AND Onboard Wrist OHR:**
+     - Per Connect IQ SDK 9.2.0 `Toybox.Sensor`: `SENSOR_HEARTRATE` (`4`, `RemoteSensorType`) and
+       `SENSOR_ONBOARD_HEARTRATE` (`8`, `OnboardSensorType`) are separate hardware channels, and legacy
+       `setEnabledSensors([SENSOR_HEARTRATE])` explicitly enables **both** remote ANT+/BLE straps and the
+       onboard wrist optical Elevate PPG simultaneously.
+     - Leaving `SENSOR_ONBOARD_HEARTRATE` enabled while the HRM 600 was locked kept the wrist optical
+       sensor running in parallel for the entire session.
+  2. **Direct Hotkey App Exit (`onStop` -> `stopAppServices`) Orphaned Active/Paused `.FIT` Sessions:**
+     - Previously, `stopAppServices()` called `mSession.stop()` without calling `mSession.save()` or
+       `mSession.discard()`. If a user exited directly to the watch face via a system hotkey/shortcut
+       without opening `Pause -> Save Activity`, no `.FIT` activity was persisted—causing Garmin OS and
+       Garmin Connect to record continuous daily wrist Stress and wrist OHR across that entire window as
+       if no workout took place.
+  3. **Firmware & Settings Boundaries Identified (Documented for User Verification):**
+     - **FR965 Dynamic Heart Rate Source Switching (`Settings -> Sensors & Accessories -> Wrist Heart Rate -> Source Switching`):**
+       Enabled by default on FR965 firmware; intentionally keeps optical wrist LEDs active alongside a
+       connected chest strap and can blend/switch `.FIT` HR to wrist OHR unless toggled **Off** in watch
+       settings.
+     - **Lobby vs. Active `ActivityRecording.Session` & `SensorHistory` Sync Architecture:**
+       Built-in Garmin sport profiles enter firmware Activity Mode immediately upon opening the pre-start
+       screen, whereas Connect IQ `ActivityRecording` only suspends 24/7 Stress after `mSession.start()`
+       is active—and Garmin Connect overlays the orange Activity Stress blockout bar / activity HR timeline
+       only after the saved `.FIT` file syncs (`SkyRingGarmin`'s 4-hour sparklines also average 10-minute
+       buckets, so walks shorter than an interior 10-minute bucket leave adjacent pre/post samples non-empty).
+
+- Code Fixes Implemented (`source/WorkoutSession.mc`):
+  1. **`syncOnboardOpticalHrState(nowMs)` (`Sensor.disableSensorType(Sensor.SENSOR_ONBOARD_HEARTRATE)`):**
+     - Leaves initial Lobby acquisition untouched until `hrm.isConnected() == true`.
+     - As soon as `HrmManager` verifies the external HRM 600 lock, explicitly calls
+       `Sensor.enableSensorType(Sensor.SENSOR_HEARTRATE)` + `Sensor.disableSensorType(Sensor.SENSOR_ONBOARD_HEARTRATE)`
+       so Connect IQ shuts off onboard wrist optical HR while the chest strap is locked.
+     - Includes a **3.5-second hardware watchdog** during the initial 10s proof window: if any firmware
+       revision ever starves native `Sensor` / `Activity.Info` HR upon disabling `SENSOR_ONBOARD_HEARTRATE`,
+       it automatically restores onboard HR well inside the `8.0s` drop window and latches safe mode.
+     - Automatically re-enables `SENSOR_ONBOARD_HEARTRATE` whenever the strap drops (`STATE_DROPPED`) or
+       the user confirms `"START = WRIST HR"`, and re-suppresses upon strap recovery.
+  2. **Guaranteed `.FIT` Finalization on Direct App Exit (`stopAppServices()`):**
+     - If `mSession != null` when `onStop()` runs, stops recording and calls `mSession.save()` whenever
+       `mActiveSeconds > 0` (flushing final `activity_steps`), or `mSession.discard()` when `mActiveSeconds == 0`.
+  3. **Lightweight `2.5s` One-Shot Post-Save `timeToRecovery` Settle Check (`mPostSaveTimer`):**
+     - Keeps GPS, BLE, ANT+, HR sensors, and the 1-Hz loop `100% OFF` at `0 ms` on `saveSession()`, then
+       fires a single non-repeating `2.5s` check (`onPostSaveSettle()`, cancelled on exit/Lobby) to pick up
+       Firstbeat's asynchronous post-save `ActivityMonitor.Info.timeToRecovery` update.
+
+- Regression Verification:
+  - `node tools/check_walk_hike.js`: **`PASS`**.
+  - FR965 simulator unit tests (`monkey-tests.jungle`, expanded to 22 tests including
+    `onboardOpticalHrSuppressesWhenStrapLocksRestoresOnDropAndWatchdogProtectsStream`): **`22/22 PASS`**.
+  - Release `.prg` binaries (`-r -O 2p -w`, `0` warnings) rebuilt and verified identical at `bin\` and `source\`.

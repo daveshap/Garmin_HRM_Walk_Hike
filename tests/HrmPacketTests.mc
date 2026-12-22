@@ -147,3 +147,70 @@ function zeroHijackNativeModeDropsIfNativeFitHrStreamStopsAndCyclesBeatListener(
     Test.assertEqual(mgr.consumeBeatListenerRefreshNeeded(), false);
     return true;
 }
+
+(:test)
+function bleScanDutyCycleWristOnlySuppressionAndCleanRadioTeardown(logger as Test.Logger) as Boolean {
+    // 1. Verify proven 3.5s max scan window + low-power connected/paused BLE rest intervals
+    Test.assertEqual(HrmManager.computeBleScanMaxOnMs(HrmManager.STATE_CONNECTED), 3500);
+    Test.assertEqual(HrmManager.computeBleScanMaxOnMs(HrmManager.STATE_SEARCHING), 3500);
+    Test.assertEqual(HrmManager.computeBleScanRestGapMs(HrmManager.STATE_CONNECTED, false), 15000);
+    Test.assertEqual(HrmManager.computeBleScanRestGapMs(HrmManager.STATE_CONNECTED, true), 20000);
+    Test.assertEqual(HrmManager.computeBleScanRestGapMs(HrmManager.STATE_DROPPED, false), 8000);
+    Test.assertEqual(HrmManager.computeBleScanRestGapMs(HrmManager.STATE_SEARCHING, false), 1200);
+    Test.assertEqual(HrmManager.computeBleScanRestGapMs(HrmManager.STATE_RECONNECTING, false), 1000);
+
+    // 2. REGRESSION GUARD: On FR965 when HRM 600 is paired in Garmin's native system Sensors menu
+    //    (where Sensor.getRegisteredSensors() returns 0 CIQ SensorDelegate items), startListening()
+    //    MUST activate BOTH AntPlus.RunningDynamics AND passive BLE scanning after the 2.0s head-start!
+    var mgr = new HrmManager();
+    Test.assertEqual(mgr.isRadioActive(), false);
+    Test.assertEqual(mgr.isBleScanning(), false);
+    Test.assertEqual(mgr.isAntSearchActive(), false);
+
+    mgr.startListening();
+    var tStart = Toybox.System.getTimer();
+    Test.assertEqual(mgr.isRadioActive(), true);
+    Test.assertEqual(mgr.isAntSearchActive(), true);
+    Test.assertEqual(mgr.shouldRunPassiveBleScanner(), true);
+
+    // Advance past 2.0s native OS connect head-start -> passive BLE scanner MUST actually turn ON!
+    mgr.onSecondTickWithHr(tStart + 2500, false, 72);
+    Test.assertEqual(mgr.isBleScanning(), true);
+
+    // Once locked over BLE, AntPlus.RunningDynamics search shuts down to save ANT+ RF battery,
+    // and immediately re-activates if the BLE connection later drops!
+    mgr.onExternalHrPacket(72, "BLE", 0, tStart + 2600);
+    Test.assertEqual(mgr.isConnected(), true);
+    Test.assertEqual(mgr.isAntSearchActive(), false);
+    mgr.onSecondTickWithHr(tStart + 65000, true, 74); // Exceeds 55s BLE beacon timeout -> drops
+    Test.assertEqual(mgr.state(), HrmManager.STATE_DROPPED);
+    Test.assertEqual(mgr.isAntSearchActive(), true);
+
+    // 3. Starting workout on Wrist HR suppresses passive BLE + ANT+ search until manual reconnect or Lobby reset
+    var mgr2 = new HrmManager();
+    mgr2.startListening();
+    mgr2.markStartedWithoutStrap();
+    Test.assertEqual(mgr2.isWristOnlyConfirmed(), true);
+    Test.assertEqual(mgr2.shouldRunPassiveBleScanner(), false);
+    Test.assertEqual(mgr2.isBleScanning(), false);
+    Test.assertEqual(mgr2.isAntSearchActive(), false);
+
+    mgr2.reconnectNowAt(20000, false);
+    Test.assertEqual(mgr2.isWristOnlyConfirmed(), false);
+    Test.assertEqual(mgr2.state(), HrmManager.STATE_RECONNECTING);
+    Test.assertEqual(mgr2.shouldRunPassiveBleScanner(), true);
+    Test.assertEqual(mgr2.isAntSearchActive(), true);
+
+    mgr2.markStartedWithoutStrap();
+    mgr2.resetForLobby();
+    Test.assertEqual(mgr2.isWristOnlyConfirmed(), false);
+    Test.assertEqual(mgr2.shouldRunPassiveBleScanner(), true);
+    Test.assertEqual(mgr2.isAntSearchActive(), true);
+
+    mgr2.stopListening();
+    mgr.stopListening();
+    Test.assertEqual(mgr2.isRadioActive(), false);
+    Test.assertEqual(mgr2.isBleScanning(), false);
+    Test.assertEqual(mgr2.isAntSearchActive(), false);
+    return true;
+}

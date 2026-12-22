@@ -11,15 +11,22 @@ import Toybox.WatchUi;
 // NEVER calls BluetoothLowEnergy.pairDevice() so Garmin's native Toybox.Sensor & ActivityRecording
 // stack retains 100% exclusive ownership of the HRM 600 connection for .FIT recording.
 class HrmBleDelegate extends BluetoothLowEnergy.BleDelegate {
-    private var mOwner as HrmManager;
+    private var mOwner as HrmManager?;
 
-    public function initialize(owner as HrmManager) {
+    public function initialize(owner as HrmManager?) {
         BleDelegate.initialize();
         mOwner = owner;
     }
 
+    public function detach() as Void {
+        mOwner = null;
+    }
+
     public function onScanResults(scanResults as BluetoothLowEnergy.Iterator) as Void {
-        mOwner.handleBleScanResults(scanResults);
+        var owner = mOwner;
+        if (owner != null) {
+            owner.handleBleScanResults(scanResults);
+        }
     }
 }
 
@@ -58,13 +65,18 @@ class HrmManager {
 
     // Active 1-Hz managed ANT+ RunningDynamics timeout
     public static const PACKET_TIMEOUT_MS = 6500;
-    // Multi-pulse passive BLE advertisement timeout (4-5 fresh duplicate-cleared scan pulses)
-    public static const PASSIVE_BLE_TIMEOUT_MS = 22000;
+    // Low-power multi-pulse passive BLE beacon timeout (3 sparse 15s verification cycles;
+    // instant <8s HR stream loss is caught independently by NATIVE_HR_FRESH_MS!)
+    public static const PASSIVE_BLE_TIMEOUT_MS = 55000;
 
-    // Duty-cycled passive BLE scan-pulse timings
+    // Proven 3.5s max scan window (catches 1.3-2.0s secondary BLE advertisements when HRM 600 is already
+    // connected in Garmin's native Sensors menu, while stopping in <1s on the first matching packet!)
     public static const PASSIVE_SCAN_MAX_ON_MS = 3500;
-    public static const PASSIVE_SCAN_REST_CONNECTED_MS = 3000;
-    public static const PASSIVE_SCAN_REST_SEARCH_MS = 1000;
+    public static const PASSIVE_SCAN_REST_CONNECTED_MS = 15000;
+    public static const PASSIVE_SCAN_REST_PAUSED_MS = 20000;
+    public static const PASSIVE_SCAN_REST_DROPPED_MS = 8000;
+    public static const PASSIVE_SCAN_REST_SEARCH_MS = 1200;
+    public static const PASSIVE_SCAN_REST_RECONNECT_MS = 1000;
 
     // Uncontested radio head-start for Garmin's native OS Sensor stack on launch & reconnect
     public static const NATIVE_CONNECT_HEADSTART_MS = 2000;
@@ -73,7 +85,7 @@ class HrmManager {
     // Hold window pairing a recent passive radio beacon with the arriving native Sensor HR sample
     public static const BEACON_LATCH_HOLD_MS = 4500;
     // Periodic refresh interval for Sensor.getRegisteredSensors()
-    public static const REG_SENSOR_REFRESH_MS = 15000;
+    public static const REG_SENSOR_REFRESH_MS = 30000;
 
     public static const LOCK_CONFIRM_SPAN_MS = 600;
     public static const CANDIDATE_MAX_SPAN_MS = 12000;
@@ -95,17 +107,22 @@ class HrmManager {
     private var mSavedBleName as String? = null;
     private var mSavedAntId as Number = 0;
 
-    // Native OS Settings -> Sensors & Accessories inspection state
+    // Optional sensor registry hints (NOTE: Toybox.Sensor.getRegisteredSensors() only enumerates
+    // CIQ SensorDelegate-paired sensors and returns empty for straps paired in Garmin's built-in
+    // system Sensors & Accessories menu—so these fields are strictly optional ranking hints, NEVER gates!)
     private var mNativeBleAddress as ByteArray? = null;
     private var mNativeSensorName as String? = null;
     private var mHasEnabledNativeExternalHrm as Boolean = false;
     private var mAllRegisteredExternalDisabled as Boolean = false;
     private var mLastRegCheckMs as Number? = null;
 
+    private var mRadioActive as Boolean = false;
     private var mState as Number = STATE_SEARCHING;
     private var mEverConnected as Boolean = false;
     private var mWarnedNoStrapOnStart as Boolean = false;
+    private var mConfirmedWristOnly as Boolean = false;
     private var mIsWorkoutActive as Boolean = false;
+    private var mIsWorkoutPaused as Boolean = false;
 
     // Live native Toybox.Sensor HR tracking (exact stream feeding ActivityRecording .FIT)
     private var mLatestSystemHr as Number? = null;
@@ -138,8 +155,6 @@ class HrmManager {
 
         loadSavedIdentity();
         refreshNativeRegisteredHrm();
-        initBle();
-        initRunningDynamics();
     }
 
     public static function isHrmDeviceName(name as String?) as Boolean {
@@ -164,9 +179,11 @@ class HrmManager {
         }
     }
 
-    // Queries Garmin's native Settings -> Sensors & Accessories registry (`Toybox.Sensor`)
-    // so we lock onto the exact external strap that Garmin's .FIT recorder uses, and detect
-    // if no external HRM is paired or if the user toggled their external HRM OFF in watch settings.
+    // Reads optional sensor metadata from Toybox.Sensor.getRegisteredSensors() when present.
+    // IMPORTANT HARDWARE INVARIANT: Straps paired in Garmin's native system `Settings -> Sensors & Accessories`
+    // are NOT returned by `Sensor.getRegisteredSensors()` (which is for CIQ SensorDelegate pairings and
+    // returns 0 external entries on normal FR965 setups). Never disable BLE scanning or ANT+ RunningDynamics
+    // when `foundAnyExternal == false`!
     public function refreshNativeRegisteredHrm() as Void {
         mNativeBleAddress = null;
         mNativeSensorName = null;
@@ -174,6 +191,7 @@ class HrmManager {
         mAllRegisteredExternalDisabled = false;
 
         if (!(Sensor has :getRegisteredSensors)) {
+            syncRunningDynamics();
             return;
         }
         try {
@@ -214,6 +232,7 @@ class HrmManager {
             mAllRegisteredExternalDisabled = (foundAnyExternal && !foundEnabledExternal);
         } catch (e) {
         }
+        syncRunningDynamics();
     }
 
     public function hasEnabledNativeExternalHrm() as Boolean {
@@ -261,14 +280,35 @@ class HrmManager {
         if (!(Toybox has :BluetoothLowEnergy)) {
             return;
         }
+        if (mBleReady && mBleDelegate != null) {
+            return;
+        }
         try {
-            mBleDelegate = new HrmBleDelegate(self);
-            BluetoothLowEnergy.setDelegate(mBleDelegate);
+            var del = new HrmBleDelegate(self);
+            mBleDelegate = del;
+            BluetoothLowEnergy.setDelegate(del);
             mBleReady = true;
             releaseAnyLegacyCiqBlePairings();
         } catch (e) {
+            mBleDelegate = null;
             mBleReady = false;
         }
+    }
+
+    private function teardownBle(nowMs as Number) as Void {
+        stopBleScan(nowMs);
+        releaseAnyLegacyCiqBlePairings();
+        if (mBleDelegate != null) {
+            (mBleDelegate as HrmBleDelegate).detach();
+            mBleDelegate = null;
+        }
+        if (mBleReady && (Toybox has :BluetoothLowEnergy)) {
+            try {
+                BluetoothLowEnergy.setDelegate(new BluetoothLowEnergy.BleDelegate());
+            } catch (e) {
+            }
+        }
+        mBleReady = false;
     }
 
     private function releaseAnyLegacyCiqBlePairings() as Void {
@@ -289,7 +329,22 @@ class HrmManager {
         }
     }
 
-    private function initRunningDynamics() as Void {
+    // Keeps Garmin's shared native AntPlus.RunningDynamics tracker active during Lobby search,
+    // Reconnect, Drop recovery, and ANT+ connections—and releases it ONLY once locked over BLE,
+    // during confirmed Wrist-HR-only workouts, or when stopped (`PHASE_SAVED` / app exit).
+    private function syncRunningDynamics() as Void {
+        var shouldRunAnt = mRadioActive
+            && !mAllRegisteredExternalDisabled
+            && !(mConfirmedWristOnly && mState != STATE_RECONNECTING)
+            && !(mState == STATE_CONNECTED && mProtocol.equals("BLE"));
+
+        if (!shouldRunAnt) {
+            mRunningDynamics = null;
+            return;
+        }
+        if (mRunningDynamics != null) {
+            return;
+        }
         if (!(Toybox has :AntPlus) || !(AntPlus has :RunningDynamics)) {
             return;
         }
@@ -302,6 +357,8 @@ class HrmManager {
 
     public function startListening() as Void {
         var nowMs = System.getTimer();
+        mRadioActive = true;
+        initBle();
         stopBleScan(nowMs);
         releaseAnyLegacyCiqBlePairings();
         refreshNativeRegisteredHrm();
@@ -312,8 +369,40 @@ class HrmManager {
 
     public function stopListening() as Void {
         var nowMs = System.getTimer();
-        stopBleScan(nowMs);
-        releaseAnyLegacyCiqBlePairings();
+        mRadioActive = false;
+        teardownBle(nowMs);
+        mRunningDynamics = null;
+    }
+
+    public function resetForLobby() as Void {
+        mConfirmedWristOnly = false;
+        mWarnedNoStrapOnStart = false;
+        mIsWorkoutActive = false;
+        mIsWorkoutPaused = false;
+        if (mState == STATE_DROPPED && !mEverConnected) {
+            mState = STATE_SEARCHING;
+        }
+        syncRunningDynamics();
+    }
+
+    public function setWorkoutPaused(paused as Boolean) as Void {
+        mIsWorkoutPaused = paused;
+    }
+
+    public function isRadioActive() as Boolean {
+        return mRadioActive;
+    }
+
+    public function isBleScanning() as Boolean {
+        return mBleScanning;
+    }
+
+    public function isAntSearchActive() as Boolean {
+        return mRunningDynamics != null;
+    }
+
+    public function isWristOnlyConfirmed() as Boolean {
+        return mConfirmedWristOnly;
     }
 
     private function startBleScan(nowMs as Number) as Void {
@@ -351,6 +440,7 @@ class HrmManager {
             buzzTap();
         }
 
+        mConfirmedWristOnly = false;
         mState = STATE_RECONNECTING;
         mStrapBpm = null;
         mCandidateFirstMs = null;
@@ -360,6 +450,9 @@ class HrmManager {
 
         // 1. Shut down Connect IQ passive BLE scanning completely BEFORE cycling Garmin's native
         //    OS Sensor manager so zero CIQ radio activity competes with the native reconnect.
+        if (mRadioActive && !mBleReady) {
+            initBle();
+        }
         stopBleScan(nowMs);
         releaseAnyLegacyCiqBlePairings();
         refreshNativeRegisteredHrm();
@@ -380,9 +473,12 @@ class HrmManager {
     public function markStartedWithoutStrap() as Void {
         if (mState != STATE_CONNECTED) {
             mWarnedNoStrapOnStart = true;
+            mConfirmedWristOnly = true;
+            stopBleScan(System.getTimer());
             if (mState != STATE_RECONNECTING) {
                 mState = STATE_DROPPED;
             }
+            syncRunningDynamics();
         }
     }
 
@@ -438,11 +534,10 @@ class HrmManager {
             onExternalHrPacket(mLatestSystemHr as Number, latchedProto, latchedAntId, nowMs);
         }
 
-        // Check managed native AntPlus.RunningDynamics tracking state (zero conflict with native ANT+!).
-        pollManagedRunningDynamics(nowMs);
-
-        // Drive zero-connection duty-cycled BLE advertisement scan pulses after native head-start.
-        if (!mProtocol.equals("ANT+")) {
+        // Check managed native AntPlus.RunningDynamics + duty-cycled passive BLE advertisement pulses.
+        if (mRadioActive) {
+            syncRunningDynamics();
+            pollManagedRunningDynamics(nowMs);
             drivePassiveBleScanner(nowMs);
         }
 
@@ -458,6 +553,7 @@ class HrmManager {
                 mStrapBpm = null;
                 mCandidateFirstMs = null;
                 mCandidatePackets = 0;
+                syncRunningDynamics();
                 if (mIsWorkoutActive) {
                     alertDropped(nowMs);
                 }
@@ -499,18 +595,59 @@ class HrmManager {
         return Fmt.elapsedMs(nowMs, mNativeHeadstartFromMs) >= NATIVE_CONNECT_HEADSTART_MS;
     }
 
+    public static function computeBleScanMaxOnMs(state as Number) as Number {
+        return PASSIVE_SCAN_MAX_ON_MS;
+    }
+
+    public static function computeBleScanRestGapMs(state as Number, isPaused as Boolean) as Number {
+        if (state == STATE_RECONNECTING) {
+            return PASSIVE_SCAN_REST_RECONNECT_MS;
+        }
+        if (isPaused) {
+            return PASSIVE_SCAN_REST_PAUSED_MS;
+        }
+        if (state == STATE_CONNECTED) {
+            return PASSIVE_SCAN_REST_CONNECTED_MS;
+        }
+        if (state == STATE_DROPPED) {
+            return PASSIVE_SCAN_REST_DROPPED_MS;
+        }
+        return PASSIVE_SCAN_REST_SEARCH_MS;
+    }
+
+    public function shouldRunPassiveBleScanner() as Boolean {
+        if (!mRadioActive || !mBleReady) {
+            return false;
+        }
+        if (mProtocol.equals("ANT+") && mState == STATE_CONNECTED) {
+            return false;
+        }
+        if (mAllRegisteredExternalDisabled) {
+            return false;
+        }
+        if (mConfirmedWristOnly && mState != STATE_RECONNECTING) {
+            return false;
+        }
+        return true;
+    }
+
     private function drivePassiveBleScanner(nowMs as Number) as Void {
-        if (!mBleReady || !pastNativeConnectHeadstart(nowMs)) {
+        if (!shouldRunPassiveBleScanner()) {
+            if (mBleScanning) {
+                stopBleScan(nowMs);
+            }
+            return;
+        }
+        if (!pastNativeConnectHeadstart(nowMs)) {
             return;
         }
         if (mBleScanning) {
-            if (mLastScanStartMs == null || Fmt.elapsedMs(nowMs, mLastScanStartMs) >= PASSIVE_SCAN_MAX_ON_MS) {
+            var maxOnMs = computeBleScanMaxOnMs(mState);
+            if (mLastScanStartMs == null || Fmt.elapsedMs(nowMs, mLastScanStartMs) >= maxOnMs) {
                 stopBleScan(nowMs);
             }
         } else {
-            var restGapMs = (mState == STATE_CONNECTED)
-                ? PASSIVE_SCAN_REST_CONNECTED_MS
-                : PASSIVE_SCAN_REST_SEARCH_MS;
+            var restGapMs = computeBleScanRestGapMs(mState, mIsWorkoutPaused);
             if (mLastScanStopMs == null || Fmt.elapsedMs(nowMs, mLastScanStopMs) >= restGapMs) {
                 startBleScan(nowMs);
             }
@@ -547,9 +684,7 @@ class HrmManager {
             return;
         }
 
-        // Never claim STRAP from passive BLE advertisements if zero external HRMs are paired & enabled
-        // in Garmin's native Sensors & Accessories menu (otherwise Garmin's .FIT recorder cannot record it).
-        if (mAllRegisteredExternalDisabled || ((Sensor has :getRegisteredSensors) && !mHasEnabledNativeExternalHrm)) {
+        if (mAllRegisteredExternalDisabled) {
             stopBleScan(nowMs);
             return;
         }
@@ -575,14 +710,7 @@ class HrmManager {
                 var advertisesHr = scanAdvertisesHr(r);
                 var nameMatches = isHrmDeviceName(devName);
                 var matchesNativeName = (mNativeSensorName != null && devName != null && devName.equals(mNativeSensorName));
-
-                // When Garmin's native registry supplies the paired BLE MAC address, strictly require
-                // matching that paired strap (preventing false green lock from a stranger's BLE strap at a trailhead).
-                if (mNativeBleAddress != null && (r has :hasAddress)) {
-                    if (!matchesNativeAddr && !matchesNativeName) {
-                        continue;
-                    }
-                } else if (!matchesNativeAddr && !matchesNativeName && !advertisesHr && !nameMatches) {
+                if (!matchesNativeAddr && !matchesNativeName && !advertisesHr && !nameMatches) {
                     continue;
                 }
 
@@ -668,6 +796,7 @@ class HrmManager {
         mProtocol = protocol.equals("ANT+RD") ? "ANT+" : protocol;
         mLastPacketMs = nowMs;
         mPacketCount += 1;
+        syncRunningDynamics();
 
         if (mState == STATE_CONNECTED) {
             return;
@@ -693,9 +822,11 @@ class HrmManager {
 
         var hadDroppedInWorkout = mIsWorkoutActive && (mState == STATE_DROPPED || mState == STATE_RECONNECTING);
         mState = STATE_CONNECTED;
+        mConfirmedWristOnly = false;
         mReconnectStartedMs = null;
         mCandidateFirstMs = null;
         mCandidatePackets = 0;
+        syncRunningDynamics();
 
         if (!mEverConnected) {
             mEverConnected = true;

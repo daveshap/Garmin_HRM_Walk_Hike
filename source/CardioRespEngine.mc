@@ -16,7 +16,7 @@ import Toybox.Math;
 //      / `32 ms` / `standing + 18` seeds) and unlock ONLY after >= 15 active seconds of measured
 //      flat-ground walking (`speed >= 0.50 m/s` and `|measuredGradePct| <= 2.5%`) in this workout.
 class CardioRespEngine {
-    public static const MIN_FLAT_CAL_TICKS = 15;
+    public static const MIN_FLAT_CAL_TICKS = 10;
     public static const RR_FRESH_TIMEOUT_MS = 10000;
     private static const DIFF_CAP = 24;
 

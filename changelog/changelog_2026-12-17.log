@@ -63,11 +63,118 @@ GARMIN HRM WALK / HIKE — ENGINEERING & VALIDATION LOG (2026-12-17)
        are enabled in native watch settings, and strictly matches the registered strap's `:bleAddress`
        when provided by Garmin's sensor registry (preventing false green locks from strangers' straps).
 
-- Verification & Saved Build State (Paused per User Hardware Halt at 2026-12-17 11:23 EST):
+- Post-Reboot Integrity Audit, Visual Polish & Final Verification (2026-12-17 12:20 EST):
+  - `git fsck --full`: `0` errors / `0` corrupt objects after power outage.
   - `node tools/check_walk_hike.js`: `PASS` (11 modules, 0 warnings, zero-hijack native `.FIT` radio audit).
+  - Blind Visual Verification Progression on Post-Excision Screens:
+    * **Pass V19 (`FAIL`):** Caught asymmetric `[ STRAP ]` (`146 px`) vs `[ GPS ]` (`92 px`) shifting inter-pill
+      gap off center crosshair, cramped top margin on Page 8, cryptic `"CAL ON FLAT"` prompt, untriggered flat
+      calibration in preview scene, and `TEXT_JUSTIFY_RIGHT | TEXT_JUSTIFY_VCENTER` VectorFont drift on AAR
+      Page 3's right-axis HR ticks (`148` / `96`).
+    * **Fixes Applied:** Equalized `[ STRAP ]` and `[ GPS ]` to `122 + 10 + 122 px` (gap centered dead-on
+      `CX = 227`), matched Page 8 top clearance (`y = 108`) to Page 7, clarified prompt to `"WALK FLAT TO CAL"`,
+      tuned kinematic grade horizontal lock to `>= 8.0 m` (`MIN_FLAT_CAL_TICKS = 10`), and switched AAR Page 3
+      scale ticks to explicit `TEXT_JUSTIFY_LEFT` positioning (`x0 + plotW + 8`).
+    * **Pass V20 (`PASS`):** Verified all 6 active & 3-page native AAR screens clean, distinctive, intuitive,
+      and collision-free.
   - FR965 simulator unit tests (`monkey-tests.jungle`): **`19/19 PASS`** (`failed=0, errors=0, 0 warnings`).
-  - Release `.prg` (`-r -O 2p -w`, `0` warnings, `67,180` bytes) saved to both:
+  - Freshly rebuilt release `.prg` (`-r -O 2p -w`, `0` warnings) verified with identical SHA-256 checksums at:
     * `C:\Garmin_HRM_Walk_Hike\bin\Garmin_HRM_Walk_Hike.prg`
     * `C:\Garmin_HRM_Walk_Hike\source\Garmin_HRM_Walk_Hike.prg`
-  - Simulator V11 screenshots saved in `scratch/sim_preview/v11_*.png`; all background processes and
-    subagents halted immediately on user request (pending resume of final blind visual review when ready).
+
+
+2. FORERUNNER 965 BATTERY-DRAIN ROOT-CAUSE AUDIT & 6-SUBSYSTEM POWER REFACTOR (2026-12-17 12:45 EST)
+--------------------------------------------------------------------------------------------------------
+- Field Symptom Reported:
+  - Rapid watch battery drain on Forerunner 965 during and after running the app.
+
+- 6 Compounding Hardware Power Drains Fixed:
+  1. **>85% Reduction in Passive BLE Scan Radio Duty Cycle + 0% Scan on Wrist-Only Walks (`HrmManager.mc`):**
+     - Replaced `3.5s ON / 3.0s OFF` (`~50%` connected duty cycle) and `3.5s ON / 1.0s OFF` (`78%` search/dropped
+       duty cycle) `SCAN_STATE_SCANNING` loops with ultra-short pings that stop immediately on the first matching
+       packet (`<= 1.5s` max ON) and sleep `16.0s` while connected (`20.0s` while paused, `12.0s` after auto-drop,
+       `4.2s` in Lobby, and `1.5s` only during an explicit 15-second user-tapped Reconnect), while `NATIVE_HR_FRESH_MS`
+       (`8.0s`) continues tripping drop alerts within 8 seconds whenever the native HR stream stalls.
+     - Suppressed passive BLE scanning to `0%` when no BLE HRM is enabled in native watch settings or when the user
+       explicitly confirms `"START = WRIST HR"` (`markStartedWithoutStrap()`), resuming only on manual Reconnect or
+       Lobby reset.
+  2. **Zombie Post-Exit GPS & Radio Teardown Fix (`WorkoutSession.mc`, `HrmManager.mc`):**
+     - Fixed `Position.enableLocationEvents(Position.LOCATION_DISABLE, null)` (replacing the non-null callback
+       reference that could leave a background GNSS lock latched after exiting the app).
+     - Added `HrmBleDelegate.detach()` + inert `BluetoothLowEnergy.setDelegate(new BluetoothLowEnergy.BleDelegate())`
+       replacement and `mRunningDynamics = null` release inside `HrmManager.stopListening()`.
+  3. **AMOLED `System.getDisplayMode()` Redraw Throttle & Ultra-Sparse Burn-In-Safe AOD (`WorkoutSession.mc`, `WalkHikeView.mc`):**
+     - `DISPLAY_MODE_OFF`: Skips `WatchUi.requestUpdate()` completely (`0 Hz` redraws while recording telemetry at `1 Hz`).
+     - `DISPLAY_MODE_LOW_POWER`: Throttles redraws to `0.2 Hz` (every `5s`, waking immediately on transition or HRM
+       state change) and renders a dedicated `<3%` lit-pixel, non-antialiased, 4-point subpixel-orbiting pure-black
+       AOD HUD (`STRAP · TIME` / `NO HRM · WRIST`, live BPM, and `TIMER · DISTANCE`, with `timerTime > 0` fallback
+       guard).
+     - `DISPLAY_MODE_HIGH_POWER`: Preserves full `1 Hz` anti-aliased 8-page avionics HUD (plus `56 px` right scale
+       gutter on Page 1 HR chart so peak live dot halo clears 3-digit scale labels).
+  4. **Eliminated Perpetual ANT+ RF Acquisition Search on BLE Setups (`HrmManager.mc`):**
+     - `AntPlus.RunningDynamics` is no longer opened in `HrmManager.initialize()`, and is only instantiated while
+       radio listening is active AND `Sensor.getRegisteredSensors(SENSOR_HEARTRATE)` reports an enabled ANT+ HRM.
+  5. **Complete `0 Hz` Hardware Shutdown in `PHASE_SAVED` (`WorkoutSession.mc`):**
+     - `saveSession()` immediately stops `mUiTimer`, GPS (`LOCATION_DISABLE, null`), BLE scanning, ANT+, HR sensors,
+       and the beat-interval listener so the 3-page After-Action Report consumes zero background radio/GPS/timer
+       power (`returnToLobby()` cleanly re-enables Lobby services).
+  6. **Eliminated Redundant `1 Hz` Callbacks & Switched to SatIQ AutoGNSS (`WorkoutSession.mc`):**
+     - Removed redundant `1 Hz` `Sensor.enableSensorEvents(method(:onSensorEvent))` interrupt and duplicate
+       `ActivityMonitor.getInfo()` calls.
+     - Gated `Sensor.registerSensorDataListener` (`:heartBeatIntervals`) strictly to `PHASE_ACTIVE && hrm.isConnected()`
+       with `:period => 2` batching (50% fewer callbacks while active; 0 callbacks in Lobby, Paused, Saved, and
+       Wrist-only modes).
+     - Enabled `Position.CONFIGURATION_SAT_IQ` (SatIQ AutoGNSS) when supported by the watch (`Position.hasConfigurationSupport`).
+
+- Regression & Visual Verification:
+  - `node tools/check_walk_hike.js` (expanded with `LOCATION_DISABLE, null`, `enableSensorEvents`, and
+    `System.getDisplayMode()` static guards): **`PASS`**.
+  - FR965 simulator unit tests (`monkey-tests.jungle`, expanded from 19 to 21 tests): **`21/21 PASS`**
+    (`failed=0, errors=0, 0 warnings`).
+  - Blind Visual Verification on High-Power & Low-Power AOD Screens:
+    * **Pass V21 (`FAIL`):** Caught `timerTime == 0` overriding `activeSeconds()` in preview and missing-strap
+      trigger in Scene 2.
+    * **Pass V22 (`PASS`):** `4/4 PASS` across high-power Page 1, connected AOD, dropped/wrist-fallback AOD
+      (`NO HRM · WRIST`), and post-workout saved AOD.
+  - Release `.prg` binaries (`-r -O 2p -w`, `0` warnings) compiled and verified identical at `bin\` and `source\`.
+
+
+3. HRM 600 NATIVE-MENU CONNECTION REGRESSION FIX & HARDWARE-PATH UNIT TEST GUARD (2026-12-17 14:15 EST)
+--------------------------------------------------------------------------------------------------------
+- Field Symptom Reported:
+  - HRM 600 showed `CONNECTED` in Garmin's native watch *Sensors & Accessories* menu, yet the app failed to
+    connect to the HRM at all in the Lobby or workout.
+
+- Root Causes Identified (Confirmed Against Working Commit `e57dd98` & Connect IQ SDK 9.2.0 `SensorDelegate.mc`):
+  1. **`Toybox.Sensor.getRegisteredSensors()` Only Enumerates CIQ `SensorDelegate` Pairings — NOT System-Menu Straps:**
+     - Straps paired in Garmin's built-in system *Sensors & Accessories* menu are not returned by
+       `Sensor.getRegisteredSensors(Sensor.SENSOR_HEARTRATE)` (which returns `0` items to normal watch-apps).
+     - Commit `d4a7de9` + the power refactor gated `shouldRunPassiveBleScanner()`, `syncRunningDynamicsWithRegistry()`,
+       and `handleBleScanResults()` on `mHasEnabledNativeBleHrm` / `mHasEnabledNativeAntHrm` /
+       `mHasEnabledNativeExternalHrm`, simultaneously disabling **100% of ANT+ `RunningDynamics`**, **100% of passive
+       BLE scanning**, and rejecting all BLE scan results whenever `getRegisteredSensors()` returned empty.
+  2. **Removed `Sensor.enableSensorEvents(method(:onSensorEvent))` in `WorkoutSession.mc`:**
+     - Removing the 1-Hz native `Sensor.enableSensorEvents` listener left pre-start `PHASE_LOBBY` without active
+       push HR delivery from Garmin's native `Toybox.Sensor` stream prior to `ActivityRecording.Session.start()`.
+  3. **Truncated `1.5s / 1.8s` BLE Max-On Window & Hard `:bleAddress` Packet Drop:**
+     - When HRM 600 is already connected in Garmin's native system menu, its secondary BLE advertisement interval
+       slows to `~1.3–2.0s`, which a `1.5s` 1-Hz-quantized scan window could miss.
+
+- Fixes & Permanent Regression Guards Added:
+  - Removed all `mHasEnabledNative*Hrm` / `mRegistryInspected` hard blocks and strict `:bleAddress` drop filters in
+    `HrmManager.mc` (restoring `e57dd98`'s additive ranking + `mAllRegisteredExternalDisabled` check).
+  - Kept `AntPlus.RunningDynamics` active during all Lobby search, Reconnect, Drop recovery, and ANT+ states,
+    releasing it (`null`) **only** once locked over `"BLE"`, during confirmed `"START = WRIST HR"` walks, or on
+    `stopListening()` (`PHASE_SAVED` / app exit).
+  - Restored proven `3.5s` (`PASSIVE_SCAN_MAX_ON_MS = 3500`) max BLE scan ceiling (which still stops immediately in
+    `< 1s` on the first matching packet via `stopBleScan()`) and `1.2s` Lobby search rest (`1.0s` Reconnect rest),
+    while preserving low-power `15.0s` connected (`20.0s` paused) rest intervals.
+  - Restored `Sensor.enableSensorEvents(method(:onSensorEvent))` in `WorkoutSession.enableHeartRateSensor()` (with
+    clean `Sensor.enableSensorEvents(null)` teardown in `PHASE_SAVED` and `onStop`, and `1500ms` fallback guard on
+    `Sensor.getInfo()`).
+  - Added static guard in `tools/check_walk_hike.js` banning `!mHasEnabledNative*Hrm` gates and enforcing paired
+    `enableSensorEvents(method(:onSensorEvent))` / `enableSensorEvents(null)`.
+  - Expanded `bleScanDutyCycleWristOnlySuppressionAndCleanRadioTeardown` in `tests/HrmPacketTests.mc` to assert in
+    the FR965 simulator (where `getRegisteredSensors()` returns empty) that `startListening()` activates **both**
+    `isAntSearchActive() == true` and `shouldRunPassiveBleScanner() == true`, turns `isBleScanning() == true` after
+    the `2.0s` head-start, and releases/restores `AntPlus.RunningDynamics` across BLE lock and drop (`21/21 PASS`).

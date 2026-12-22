@@ -40,8 +40,35 @@ for (const file of mcFiles) {
         if (/\bBluetoothLowEnergy\.pairDevice\s*\(/.test(stripped) || /\bextends\s+Ant\.GenericChannel\b/.test(stripped)) {
             throw new Error(`Native .FIT sensor hijack call in ${file}:${idx + 1}: ${line.trim()}`);
         }
+        // Guard against zombie post-exit GPS callback leak (`LOCATION_DISABLE` MUST pass `null`, never `method(...)`)
+        if (/LOCATION_DISABLE\s*,\s*method\s*\(/.test(stripped)) {
+            throw new Error(`Zombie GPS teardown leak (LOCATION_DISABLE with non-null callback) in ${file}:${idx + 1}: ${line.trim()}`);
+        }
+        // Guard against gating HRM detection on Sensor.getRegisteredSensors() presence (which only enumerates
+        // CIQ SensorDelegate pairings and returns 0 items for straps paired in Garmin's native Sensors menu!)
+        if (/!mHasEnabledNative(?:External|Ble|Ant)Hrm/.test(stripped)) {
+            throw new Error(`Broken getRegisteredSensors() gate blocking native-menu HRM straps in ${file}:${idx + 1}: ${line.trim()}`);
+        }
     });
 }
+const sessionText = fs.readFileSync(path.join(SRC_DIR, "WorkoutSession.mc"), "utf8");
+assert(
+    sessionText.includes("System.getDisplayMode()"),
+    "WorkoutSession.mc must inspect System.getDisplayMode() for AMOLED power management"
+);
+assert(
+    /Sensor\.enableSensorEvents\s*\(\s*method\s*\(\s*:onSensorEvent\s*\)\s*\)/.test(sessionText) &&
+        /Sensor\.enableSensorEvents\s*\(\s*null\s*\)/.test(sessionText),
+    "WorkoutSession.mc must enable 1-Hz native Sensor.enableSensorEvents in Lobby/Active and pass null on teardown"
+);
+assert(
+    /Sensor\.disableSensorType\s*\(\s*Sensor\.SENSOR_ONBOARD_HEARTRATE\s*\)/.test(sessionText),
+    "WorkoutSession.mc must suppress onboard wrist optical HR (SENSOR_ONBOARD_HEARTRATE) when external HRM strap is locked"
+);
+assert(
+    /Position\.enableLocationEvents\s*\(\s*Position\.LOCATION_DISABLE\s*,\s*null\s*\)/.test(sessionText),
+    "WorkoutSession.mc must disable GPS cleanly with Position.enableLocationEvents(Position.LOCATION_DISABLE, null)"
+);
 console.log(`[PASS] String .equals(), 32-bit timer, & zero-hijack native .FIT radio audit across ${mcFiles.length} Monkey C modules`);
 
 // 2. Verify icons24.fnt uses grayscale alphaChnl=1 and compiled .mbc has 4-level AA

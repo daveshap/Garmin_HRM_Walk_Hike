@@ -84,19 +84,40 @@ class WalkHikeView extends WatchUi.View {
     }
 
     public function onUpdate(dc as Graphics.Dc) as Void {
+        var dispMode = mSession.displayMode();
+
+        if (dispMode == WorkoutSession.DISPLAY_OFF) {
+            if (dc has :setAntiAlias) {
+                dc.setAntiAlias(false);
+            }
+            dc.setColor(Pal.BG, Pal.BG);
+            dc.clear();
+            return;
+        }
+
+        var settings = System.getDeviceSettings();
+        var isMetricDist = (settings.distanceUnits == System.UNIT_METRIC);
+        var isMetricElev = (settings.elevationUnits == System.UNIT_METRIC);
+        var is24Hour = settings.is24Hour;
+        var phase = mSession.phase();
+
+        if (dispMode == WorkoutSession.DISPLAY_LOW_POWER) {
+            if (dc has :setAntiAlias) {
+                dc.setAntiAlias(false);
+            }
+            dc.setColor(Pal.BG, Pal.BG);
+            dc.clear();
+            drawLowPowerAod(dc, phase, isMetricDist, is24Hour);
+            return;
+        }
+
         if (dc has :setAntiAlias) {
             dc.setAntiAlias(true);
         }
         dc.setColor(Pal.BG, Pal.BG);
         dc.clear();
 
-        var settings = System.getDeviceSettings();
-        var isMetricDist = (settings.distanceUnits == System.UNIT_METRIC);
-        var isMetricElev = (settings.elevationUnits == System.UNIT_METRIC);
-        var is24Hour = settings.is24Hour;
         var nowMs = System.getTimer();
-
-        var phase = mSession.phase();
         if (phase == WorkoutSession.PHASE_LOBBY) {
             drawLobby(dc, nowMs, is24Hour);
             return;
@@ -133,6 +154,120 @@ class WalkHikeView extends WatchUi.View {
         } else if (phase == WorkoutSession.PHASE_PAUSED) {
             drawPausedFooterPill(dc);
         }
+    }
+
+    // Ultra-sparse (<3% lit pixels, zero filled pills, zero 180-point charts, zero anti-aliasing)
+    // AMOLED Always-On Display renderer with 1-minute 4-point subpixel burn-in orbit.
+    private function drawLowPowerAod(
+        dc as Graphics.Dc,
+        phase as Number,
+        isMetricDist as Boolean,
+        is24Hour as Boolean
+    ) as Void {
+        var mins = localClockMins();
+        var orbit = mins % 4;
+        var ox = (orbit == 0 || orbit == 3) ? -3 : 3;
+        var oy = (orbit < 2) ? -3 : 3;
+        var cx = CX + ox;
+        var clkStr = Fmt.clock(mins, is24Hour);
+
+        if (phase == WorkoutSession.PHASE_LOBBY) {
+            var locked = mSession.hrm.isConnected();
+            dc.setColor(locked ? 0x12A862 : 0xB88220, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 134 + oy, fB24,
+                locked ? "STRAP READY" : "HRM SEARCH",
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+            dc.setColor(0x9E9A92, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 224 + oy, fB76,
+                Fmt.clockMain(mins, is24Hour),
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+            dc.setColor(0x6E7685, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 314 + oy, fB24,
+                mSession.modeName() + " · READY",
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+            return;
+        }
+
+        if (phase == WorkoutSession.PHASE_SAVED) {
+            var sum = mSession.savedSummary();
+            var rawDist = sum[:distM] as Float?;
+            var distTxt = (rawDist != null && (rawDist as Float) >= 0.0f)
+                ? (Fmt.distance(rawDist, isMetricDist) + (isMetricDist ? " KM" : " MI"))
+                : "--";
+            var timerMs = sum[:timerMs] as Number;
+
+            dc.setColor(0x12A862, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 138 + oy, fB24,
+                mSession.modeName() + " SAVED",
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+            dc.setColor(0x9E9A92, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(cx, 224 + oy, fB76, distTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            dc.setColor(0x6E7685, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 312 + oy, fB28,
+                Fmt.timerHMS(timerMs),
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+            return;
+        }
+
+        // Active or Paused Workout Low-Power Wrist-Down HUD
+        var strapOk = mSession.hrm.isConnected();
+        if (phase == WorkoutSession.PHASE_PAUSED) {
+            dc.setColor(0xC88E24, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 122 + oy, fB28,
+                "PAUSED  ·  " + clkStr,
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+        } else if (strapOk) {
+            dc.setColor(0x12A862, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 124 + oy, fB24,
+                "STRAP  ·  " + clkStr,
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+        } else {
+            var hasFallbackHr = (mSession.effectiveHeartRate() != null && (mSession.effectiveHeartRate() as Number) > 0);
+            dc.setColor(0xE03246, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(
+                cx, 122 + oy, fB28,
+                hasFallbackHr ? "NO HRM  ·  WRIST" : "NO HRM STRAP",
+                Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER
+            );
+        }
+
+        var effHr = mSession.effectiveHeartRate();
+        var hrTxt = (effHr != null && (effHr as Number) > 0) ? (effHr as Number).format("%d") : "--";
+        var hrCol = 0x9E9A92;
+        if (effHr != null && (effHr as Number) > 0 && strapOk) {
+            var zIdx = mSession.zones.zoneForBpm(effHr);
+            var baseCol = (zIdx >= 0) ? Pal.zoneColor(zIdx) : Pal.INK;
+            hrCol = Pal.lerp(0x000000, baseCol, 0.68f);
+        }
+        dc.setColor(hrCol, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(cx, 218 + oy, fB112, hrTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var ai = mSession.activityInfo();
+        var curTimerMs = (ai != null && ai.timerTime != null && (ai.timerTime as Number) > 0)
+            ? (ai.timerTime as Number)
+            : (mSession.activeSeconds() * 1000);
+        var curDistM = mSession.liveDistanceMeters();
+        var hasDist = (curDistM != null && (curDistM as Float) >= 0.0f);
+        var progStr = Fmt.timerHMS(curTimerMs);
+        if (hasDist) {
+            progStr = progStr + "  ·  " + Fmt.distance(curDistM, isMetricDist) + (isMetricDist ? " KM" : " MI");
+        }
+        dc.setColor(0x7C8494, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(cx, 318 + oy, fB28, progStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     // ------------------------------------------------------------------ Helpers
@@ -381,16 +516,17 @@ class WalkHikeView extends WatchUi.View {
             dc.fillCircle(dx, 17, (p == curPage) ? 4 : 2);
         }
 
-        // Symmetrically centered independent [ STRAP ] and [ GPS ] tiles around CX = 227.
-        // Fixed hrmW = 146 across all states so [ GPS ] NEVER shifts horizontally on disconnect!
+        // Symmetrically centered equal-width [ STRAP ] and [ GPS ] tiles around CX = 227:
+        // Both pills are 122px wide with a 10px center gap right on CX = 227 (aligning directly
+        // with the 12 o'clock bezel tick and vertical page crosshairs, with zero state shift).
         var pillY = 38;
         var pillH = 38;
         var pillR = 19;
 
         var isNominal = hrm.isConnected();
-        var hrmW = 146;
-        var gpsW = 92;
-        var tileGap = 8;
+        var hrmW = 122;
+        var gpsW = 122;
+        var tileGap = 10;
         var pairW = hrmW + tileGap + gpsW;
         var hrmX = CX - (pairW / 2).toNumber();
         var hrmMidX = hrmX + (hrmW / 2).toNumber();
@@ -403,31 +539,29 @@ class WalkHikeView extends WatchUi.View {
             dc.setColor(Pal.HRM_OK, Graphics.COLOR_TRANSPARENT);
             dc.drawText(sx + 24, pillY + 19, fB24, "STRAP", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         } else if (st == HrmManager.STATE_RECONNECTING) {
-            // Solid high-contrast amber master-caution annunciator
             var rem = hrm.reconnectSecondsLeft(nowMs);
             var rTxt = "RETRY " + rem.format("%d") + "s";
             drawPill(dc, hrmX, pillY, hrmW, pillH, pillR, Pal.HRM_SEARCH, Pal.HRM_SEARCH, 0);
             dc.setColor(0x05070A, Graphics.COLOR_TRANSPARENT);
             dc.drawText(hrmMidX, pillY + 19, fB24, rTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         } else {
-            // Solid vivid red master-warning annunciator paired directly with STRAP ("NO STRAP")
             var warnFill = pulseOn ? 0xFF2A40 : 0xC81629;
             drawPill(dc, hrmX, pillY, hrmW, pillH, pillR, warnFill, 0xFF6B7A, 2);
-            var nW = dc.getTextWidthInPixels("NO STRAP", fB24);
+            var nW = dc.getTextWidthInPixels("NO HRM", fB24);
             var nx = hrmMidX - ((22 + nW) / 2).toNumber();
             drawIcon(dc, nx + 8, pillY + 19, "R", Pal.INK);
             dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(nx + 22, pillY + 19, fB24, "NO STRAP", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+            dc.drawText(nx + 22, pillY + 19, fB24, "NO HRM", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         }
 
-        // Right Independent GPS Annunciator Tile
+        // Right Equal-Width Independent GPS Annunciator Tile
         var gpsX = hrmX + hrmW + tileGap;
         var gpsMidX = gpsX + (gpsW / 2).toNumber();
 
         var gpsQ = mSession.gpsQuality();
         var gpsCol = Pal.CORAL;
         var gpsBg = 0x2C100C;
-        var gpsTxt = "WAIT";
+        var gpsTxt = "NO GPS";
         if (gpsQ >= Position.QUALITY_USABLE) {
             gpsCol = Pal.HRM_OK;
             gpsBg = Pal.HRM_OK_BG;
@@ -435,7 +569,7 @@ class WalkHikeView extends WatchUi.View {
         } else if (gpsQ == Position.QUALITY_POOR || gpsQ == Position.QUALITY_LAST_KNOWN) {
             gpsCol = Pal.HRM_SEARCH;
             gpsBg = Pal.HRM_SEARCH_BG;
-            gpsTxt = "2D";
+            gpsTxt = "GPS 2D";
         }
 
         drawPill(dc, gpsX, pillY, gpsW, pillH, pillR, gpsBg, gpsCol, 2);
@@ -552,7 +686,7 @@ class WalkHikeView extends WatchUi.View {
 
         var padLeft = 16;
         var padY = 14;
-        var plotW = w - padLeft - 48; // Compact 48px right scale column for bold max/min bounds
+        var plotW = w - padLeft - 56; // 56px right scale column so live endpoint halo clears 3-digit max/min bounds
         var plotH = h - padY * 2;
         var yBot = y0 + h - padY;
 
@@ -636,13 +770,12 @@ class WalkHikeView extends WatchUi.View {
     // ------------------------------------------------------------------ Page 2: Distance, Steps & Time
 
     private function drawPageProgress(dc as Graphics.Dc, isMetricDist as Boolean) as Void {
-        var ai = mSession.activityInfo();
-        var rawDistM = (ai != null) ? ai.elapsedDistance : null;
+        // 1. Massive Upper/Equator Hero: Total Distance (y = 84..238)
+        var rawDistM = mSession.liveDistanceMeters();
         var hasDist = (rawDistM != null && (rawDistM as Float) >= 0.0f);
         var distStr = hasDist ? Fmt.distance(rawDistM, isMetricDist) : "--";
         var distLbl = isMetricDist ? "DISTANCE · KM" : "DISTANCE · MI";
 
-        // 1. Massive Upper/Equator Hero: Total Distance (y = 84..238)
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(CX, 96, fB28, distLbl, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
@@ -659,7 +792,10 @@ class WalkHikeView extends WatchUi.View {
         dc.setPenWidth(1);
 
         // 2. Lower Left: Active Time (x = 132, dynamic pixel-width fit for multi-hour "1:42:18")
-        var timerMs = (ai != null && ai.timerTime != null) ? ai.timerTime : (mSession.activeSeconds() * 1000);
+        var ai = mSession.activityInfo();
+        var timerMs = (ai != null && ai.timerTime != null && (ai.timerTime as Number) > 0)
+            ? (ai.timerTime as Number)
+            : (mSession.activeSeconds() * 1000);
         var timerStr = Fmt.timerHMS(timerMs);
         var timerFont = fitSplitFont(dc, timerStr, 152);
 
@@ -1186,35 +1322,35 @@ class WalkHikeView extends WatchUi.View {
         }
 
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(132, 94, fB24, "GRADE", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(132, 108, fB24, "GRADE", Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         var gFont = fitCompactFont(dc, gradeStr, 152);
         dc.setColor(gradeCol, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(132, 140, gFont, gradeStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(132, 154, gFont, gradeStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
         dc.setPenWidth(2);
         dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
-        dc.drawLine(CX, 90, CX, 170);
+        dc.drawLine(CX, 102, CX, 184);
         dc.setPenWidth(1);
 
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(322, 94, fB24, vertHeader, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(322, 108, fB24, vertHeader, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         var vFont = fitCompactFont(dc, vertStr, 152);
         dc.setColor(vertCol, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(322, 140, vFont, vertStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(322, 154, vFont, vertStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
-        // Baseline Divider: "CAL ON FLAT" until >= 15s of real flat walking is measured; then "VS FLAT"
-        var refLbl = ce.hasFlatBaseline() ? "VS FLAT" : "CAL ON FLAT";
+        // Baseline Divider: clear "WALK FLAT TO CAL" prompt until measured flat baseline locks; then "VS FLAT"
+        var refLbl = ce.hasFlatBaseline() ? "VS FLAT" : "WALK FLAT TO CAL";
         var refHalf = (dc.getTextWidthInPixels(refLbl, fB24) / 2).toNumber() + 12;
         dc.setPenWidth(2);
         dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
-        dc.drawLine(CX - 180, 185, CX - refHalf, 185);
-        dc.drawLine(CX + refHalf, 185, CX + 180, 185);
+        dc.drawLine(CX - 180, 202, CX - refHalf, 202);
+        dc.drawLine(CX + refHalf, 202, CX + 180, 202);
         dc.setPenWidth(1);
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(CX, 185, fB24, refLbl, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(CX, 202, fB24, refLbl, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
         // 2. Unified Center-Zero Bipolar Deviation Bars (HR, BR, HRV vs. Measured Flat-Walk Datum):
-        //    Strictly "--" with zero bar deflection until >= 15s of real flat walking is measured in this workout!
+        //    Strictly "--" with zero bar deflection until measured flat walking baseline locks in this workout!
         var dHr = ce.hrDeltaFromFlat();
         var hrDev = (dHr != null) ? ce.hrSignedDeviation() : 0.0f;
         var hrTxt = "--";
@@ -1224,7 +1360,7 @@ class WalkHikeView extends WatchUi.View {
             hrTxt = ((hv > 0) ? "+" : "") + hv.format("%d");
             hrCol = strainColorForRatio(hrDev);
         }
-        drawBipolarImpactRow(dc, 226, "HR", dHr, hrDev, hrCol, hrTxt);
+        drawBipolarImpactRow(dc, 244, "HR", dHr, hrDev, hrCol, hrTxt);
 
         var dBr = strapOk ? ce.brDeltaFromFlat() : null;
         var brDev = (dBr != null) ? ce.brSignedDeviation() : 0.0f;
@@ -1235,7 +1371,7 @@ class WalkHikeView extends WatchUi.View {
             brTxt = ((bv > 0) ? "+" : "") + bv.format("%d");
             brCol = strainColorForRatio(brDev);
         }
-        drawBipolarImpactRow(dc, 281, "BR", dBr, brDev, brCol, brTxt);
+        drawBipolarImpactRow(dc, 298, "BR", dBr, brDev, brCol, brTxt);
 
         var dHrv = strapOk ? ce.hrvPctChangeFromFlat() : null;
         var hrvDev = (dHrv != null) ? ce.hrvSignedDeviation() : 0.0f;
@@ -1246,7 +1382,7 @@ class WalkHikeView extends WatchUi.View {
             hrvTxt = ((rv > 0) ? "+" : "") + rv.format("%d") + "%";
             hrvCol = strainColorForRatio(-hrvDev);
         }
-        drawBipolarImpactRow(dc, 336, "HRV", dHrv, hrvDev, hrvCol, hrvTxt);
+        drawBipolarImpactRow(dc, 352, "HRV", dHrv, hrvDev, hrvCol, hrvTxt);
     }
 
     private function strainColorForRatio(strainRatio as Float) as Number {
@@ -1268,22 +1404,23 @@ class WalkHikeView extends WatchUi.View {
         barCol as Number,
         deltaTxt as String
     ) as Void {
-        // Full-span 190px track (x = 108..298, matching Page 3's x = 110..296 cohesive bar-to-number lockup!)
-        var barX = 108;
-        var barW = 190;
-        var midX = barX + (barW / 2).toNumber(); // x = 203 shared vertical Flat-Cruise Datum
-        var halfW = (barW / 2).toNumber();       // 95 px each direction
-        var rightEdgeX = 388;
+        // Optically balanced row across circular chord:
+        //   Left tag ("HR"/"BR"/"HRV") centered at x = 80 | 194px track x = 114..308 (midX = 211) | Value centered at x = 348
+        var barX = 114;
+        var barW = 194;
+        var midX = barX + (barW / 2).toNumber();
+        var halfW = (barW / 2).toNumber();
+        var valCenterX = 348;
 
         // Left: Bold System Tag ("HR", "BR", "HRV")
         dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(74, ry, fB28, label, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(80, ry, fB28, label, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
 
         // Center: Full-Span 22px Rounded Track
         dc.setColor(Pal.TRACK, Graphics.COLOR_TRANSPARENT);
         dc.fillRoundedRectangle(barX, ry - 11, barW, 22, 7);
 
-        // Strict One-Sided Directional Fill (ZERO corner-radius back-bleed across midX, ZERO bar on 0):
+        // Strict One-Sided Directional Fill (zero corner-radius back-bleed across midX, zero bar on 0):
         if (deltaVal != null && (deltaVal as Number) != 0) {
             var dv = deltaVal as Number;
             var magPx = Fmt.round(signedDev.abs() * (halfW - 3).toFloat());
@@ -1306,22 +1443,17 @@ class WalkHikeView extends WatchUi.View {
             }
         }
 
-        // Crisp White Vertical Flat-Cruise Reference Datum at exact bar midpoint (x = 203)
+        // Crisp White Vertical Flat-Cruise Reference Datum at exact bar midpoint
         dc.setColor(Pal.BG, Graphics.COLOR_TRANSPARENT);
         dc.fillRectangle(midX - 2, ry - 14, 5, 28);
         dc.setColor(Pal.INK, Graphics.COLOR_TRANSPARENT);
         dc.fillRectangle(midX - 1, ry - 14, 3, 28);
 
-        // Right: Signed Delta tightly coupled to the bar track (x = 308..388)
-        var dFont = fB38;
-        var tW = dc.getTextWidthInPixels(deltaTxt, dFont);
-        if (tW > 84) {
-            dFont = fB28;
-            tW = dc.getTextWidthInPixels(deltaTxt, dFont);
-        }
+        // Right: Signed Delta or "--" centered cleanly in the right column (x = 348, max 72px)
+        var dFont = (dc.getTextWidthInPixels(deltaTxt, fB38) <= 72) ? fB38 : fB28;
         var valCol = deltaTxt.equals("--") ? Pal.SUBTLE : barCol;
         dc.setColor(valCol, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(rightEdgeX - tW, ry, dFont, deltaTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(valCenterX, ry, dFont, deltaTxt, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
     }
 
     // ------------------------------------------------------------------ Overlays & Saved Summary
@@ -1577,17 +1709,19 @@ class WalkHikeView extends WatchUi.View {
         var maxTxt = (maxHr > 0) ? maxHr.format("%d") : "--";
 
         // Coupled single-line Heart Rate summary caption directly under the crimson HR trace
+        var avgLblW = dc.getTextWidthInPixels("AVG", fB24);
+        var maxLblW = dc.getTextWidthInPixels("MAX", fB24);
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(98, 214, fB24, "AVG", Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(104 - avgLblW, 214, fB24, "AVG", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor((avgHr > 0) ? Pal.INK : Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(108, 212, fB44, avgTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(112, 212, fB44, avgTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
 
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(254, 214, fB24, "MAX", Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(256 - maxLblW, 214, fB24, "MAX", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor((maxHr > 0) ? Pal.CORAL : Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(264, 212, fB44, maxTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(344, 216, fR23, "BPM", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(342, 216, fR23, "BPM", Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
 
         drawHDivider(dc, 246, 172);
 
@@ -1620,7 +1754,7 @@ class WalkHikeView extends WatchUi.View {
     ) as Void {
         var series = mSession.hrSeries;
         var n = series.count();
-        var plotW = w - 46; // Right 46px column reserved for exact peak/min BPM scale ticks
+        var plotW = w - 38; // Compact 38px right scale gutter tightly coupled (8px gap) to curve endpoint
         var yTop = y0 + 8;
         var yBot = y0 + h - 6;
         var plotH = yBot - yTop;
@@ -1712,18 +1846,21 @@ class WalkHikeView extends WatchUi.View {
         }
         dc.setPenWidth(1);
 
-        // 3. Exact plotted-Y right-hand peak & trough scale ticks
+        // 3. Exact plotted-Y right-hand peak & trough scale ticks (explicit TEXT_JUSTIFY_LEFT width offset
+        //    to avoid Garmin VectorFont TEXT_JUSTIFY_RIGHT (0) | TEXT_JUSTIFY_VCENTER (4) center-fallback drift!)
         var yMaxLbl = yBot - Fmt.round(((maxV - lo).toFloat() / (hi - lo).toFloat()) * plotH.toFloat());
         var yMinLbl = yBot - Fmt.round(((minV - lo).toFloat() / (hi - lo).toFloat()) * plotH.toFloat());
         if (yMinLbl - yMaxLbl < 26) {
             yMaxLbl = yTop + 4;
             yMinLbl = yBot - 4;
         }
-        var rightX = x0 + w;
+        var maxScaleTxt = maxV.format("%d");
+        var minScaleTxt = minV.format("%d");
+        var scaleLeftX = x0 + plotW + 8;
         dc.setColor(Pal.CORAL, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(rightX, yMaxLbl, fR23, maxV.format("%d"), Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(scaleLeftX, yMaxLbl, fR23, maxScaleTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
         dc.setColor(Pal.SUBTLE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(rightX, yMinLbl, fR23, minV.format("%d"), Graphics.TEXT_JUSTIFY_RIGHT | Graphics.TEXT_JUSTIFY_VCENTER);
+        dc.drawText(scaleLeftX, yMinLbl, fR23, minScaleTxt, Graphics.TEXT_JUSTIFY_LEFT | Graphics.TEXT_JUSTIFY_VCENTER);
 
         if (peakX >= 0) {
             dc.setColor(Pal.BG, Graphics.COLOR_TRANSPARENT);

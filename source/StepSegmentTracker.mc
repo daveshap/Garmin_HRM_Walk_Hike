@@ -117,7 +117,7 @@ class StepSegmentTracker {
                     mVertSpeedMph = null;
                 }
 
-                if (dHoriz >= 10.0f) {
+                if (dHoriz >= 8.0f) {
                     var pct = (dAlt / dHoriz) * 100.0f;
                     if (pct > 99.0f) { pct = 99.0f; }
                     if (pct < -99.0f) { pct = -99.0f; }

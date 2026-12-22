@@ -46,6 +46,17 @@ class WorkoutSession {
     public static const SUMMARY_CARDIO_ELEV = 2; // AAR Page 3/3: Recorded HR Curve + Native Avg/Max HR, Ascent & Descent
     public static const SUMMARY_PAGE_COUNT = 3;
 
+    // AMOLED display power states (mirrors Toybox.System.DISPLAY_MODE_* values 0, 1, 2)
+    public static const DISPLAY_HIGH_POWER = 0;
+    public static const DISPLAY_LOW_POWER = 1;
+    public static const DISPLAY_OFF = 2;
+    public static const LOW_POWER_REDRAW_PERIOD_SEC = 5;
+
+    // Onboard wrist OHR suppression watchdog timings while external HRM strap is connected
+    public static const ONBOARD_SUPPRESS_WATCHDOG_MS = 3500;
+    public static const ONBOARD_SUPPRESS_PROVE_WINDOW_MS = 10000;
+    public static const POST_SAVE_SETTLE_DELAY_MS = 2500;
+
     private const FIT_FIELD_STEPS_ID = 0;
     private const FIT_FIELD_HRV_ID = 2;
 
@@ -57,10 +68,22 @@ class WorkoutSession {
     public var cardio as CardioRespEngine;
 
     private var mUiTimer as Timer.Timer;
+    private var mPostSaveTimer as Timer.Timer;
+    private var mServicesRunning as Boolean = false;
+    private var mUiTimerRunning as Boolean = false;
+    private var mPostSaveTimerRunning as Boolean = false;
+    private var mGpsEnabled as Boolean = false;
+    private var mHrSensorEnabled as Boolean = false;
+    private var mOnboardHrSuppressed as Boolean = false;
+    private var mOnboardSuppressedAtMs as Number? = null;
+    private var mOnboardSuppressionBlocked as Boolean = false;
     private var mMode as Number = MODE_WALK;
     private var mPhase as Number = PHASE_LOBBY;
     private var mPage as Number = PAGE_HR_TREND;
     private var mSummaryPage as Number = SUMMARY_TOTALS;
+    private var mDisplayTickCount as Number = 0;
+    private var mLastDisplayMode as Number = DISPLAY_HIGH_POWER;
+    private var mLastHrmState as Number = HrmManager.STATE_SEARCHING;
 
     // Pre-start missing-strap warning gate: first press warns, second press confirms wrist HR.
     // Stored as nullable start timestamp (NEVER -1, because System.getTimer() is negative after 24.85d uptime!).
@@ -110,6 +133,7 @@ class WorkoutSession {
         stepTracker = new StepSegmentTracker();
         cardio = new CardioRespEngine();
         mUiTimer = new Timer.Timer();
+        mPostSaveTimer = new Timer.Timer();
 
         loadPreferences();
     }
@@ -148,39 +172,287 @@ class WorkoutSession {
         return "OVERREACH";
     }
 
+    // Pure AMOLED display-mode redraw gate:
+    //   - DISPLAY_OFF (2):       0 Hz redraws (telemetry still records at 1 Hz in background)
+    //   - DISPLAY_LOW_POWER (1): Immediate redraw on transition into AOD or HRM state change,
+    //                            then throttled to 0.2 Hz (once every 5s)
+    //   - DISPLAY_HIGH_POWER (0): Full 1 Hz responsive redraws while wrist is raised
+    public static function shouldRequestDisplayUpdate(
+        displayMode as Number,
+        tickCounter as Number,
+        prevDisplayMode as Number,
+        hrmStateChanged as Boolean
+    ) as Boolean {
+        if (displayMode == DISPLAY_OFF) {
+            return false;
+        }
+        if (displayMode == DISPLAY_LOW_POWER) {
+            if (prevDisplayMode != DISPLAY_LOW_POWER || hrmStateChanged) {
+                return true;
+            }
+            return (tickCounter % LOW_POWER_REDRAW_PERIOD_SEC) == 0;
+        }
+        return true;
+    }
+
+    public static function currentSystemDisplayMode() as Number {
+        if (System has :getDisplayMode) {
+            var mode = System.getDisplayMode();
+            if (mode == System.DISPLAY_MODE_OFF) {
+                return DISPLAY_OFF;
+            }
+            if (mode == System.DISPLAY_MODE_LOW_POWER) {
+                return DISPLAY_LOW_POWER;
+            }
+        }
+        return DISPLAY_HIGH_POWER;
+    }
+
+    public function displayMode() as Number {
+        return currentSystemDisplayMode();
+    }
+
     public function startAppServices() as Void {
-        try {
-            Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE]);
-            Sensor.enableSensorEvents(method(:onSensorEvent));
-        } catch (e) {
+        if (mPhase == PHASE_SAVED) {
+            return;
         }
-        registerBeatIntervalListener();
-        try {
-            Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPositionEvent));
-        } catch (e) {
-        }
+        enableHeartRateSensor();
+        enableSatIqGps();
+        hrm.setWorkoutPaused(mPhase == PHASE_PAUSED);
         hrm.startListening();
-        mUiTimer.start(method(:onSecondTimer), 1000, true);
+        syncBeatIntervalListener();
+        if (!mUiTimerRunning) {
+            mUiTimer.start(method(:onSecondTimer), 1000, true);
+            mUiTimerRunning = true;
+        }
+        mServicesRunning = true;
+    }
+
+    // Complete hardware power-down used both on app exit (`onStop`) and immediately upon saving
+    // an activity (`PHASE_SAVED` After-Action Report runs at 0 Hz with GPS, BLE, ANT+ & Sensors OFF).
+    private function shutdownRuntimeHardware() as Void {
+        if (mUiTimerRunning) {
+            mUiTimer.stop();
+            mUiTimerRunning = false;
+        }
+        stopPostSaveTimer();
+        unregisterBeatIntervalListener();
+        disableHeartRateSensor();
+        disableGps();
+        hrm.stopListening();
+        mServicesRunning = false;
+    }
+
+    private function stopPostSaveTimer() as Void {
+        if (mPostSaveTimerRunning) {
+            try {
+                mPostSaveTimer.stop();
+            } catch (e) {
+            }
+            mPostSaveTimerRunning = false;
+        }
     }
 
     public function stopAppServices() as Void {
-        mUiTimer.stop();
-        if (mSession != null && mSession.isRecording()) {
+        // Guarantee any active or paused recording is cleanly closed and persisted (or discarded if 0s)
+        // even if the user exits directly to the watch face via a system hotkey without opening Pause -> Save.
+        if (mSession != null) {
             try {
-                mSession.stop();
+                if (mSession.isRecording()) {
+                    mSession.stop();
+                }
+                if (mActiveSeconds > 0) {
+                    if (mFitStepsField != null && stepTracker.hasSteps()) {
+                        try {
+                            mFitStepsField.setData(stepTracker.totalSteps());
+                        } catch (eFit) {
+                        }
+                    }
+                    mSession.save();
+                } else {
+                    mSession.discard();
+                }
             } catch (e) {
             }
+            mSession = null;
+            mFitStepsField = null;
+            mFitHrvField = null;
         }
+        shutdownRuntimeHardware();
+    }
+
+    public function areRuntimeServicesActive() as Boolean {
+        return mServicesRunning;
+    }
+
+    public function isGpsHardwareEnabled() as Boolean {
+        return mGpsEnabled;
+    }
+
+    public function isBeatIntervalListenerActive() as Boolean {
+        return mHighRateListenerActive;
+    }
+
+    public function isOnboardOpticalHrSuppressed() as Boolean {
+        return mOnboardHrSuppressed;
+    }
+
+    public function isPostSaveSettlePending() as Boolean {
+        return mPostSaveTimerRunning;
+    }
+
+    public function setSystemHrSampleForTest(hr as Number?, sampleAtMs as Number?) as Void {
+        mSystemHr = hr;
+        mLastSystemHrMs = sampleAtMs;
+    }
+
+    private function enableHeartRateSensor() as Void {
+        if (mHrSensorEnabled) {
+            return;
+        }
+        try {
+            // Enable SENSOR_HEARTRATE AND register enableSensorEvents(method(:onSensorEvent)) so Garmin's
+            // native OS external HRM stream wakes and pushes 1-Hz HR events immediately in PHASE_LOBBY
+            // (before ActivityRecording.Session.start()), then tears down cleanly in PHASE_SAVED / onStop.
+            Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE] as Array<Sensor.SensorType>);
+            Sensor.enableSensorEvents(method(:onSensorEvent));
+            mHrSensorEnabled = true;
+        } catch (e) {
+            mHrSensorEnabled = false;
+        }
+    }
+
+    public function onSensorEvent(info as Sensor.Info) as Void {
+        if (info.heartRate != null && (info.heartRate as Number) > 0) {
+            mSystemHr = info.heartRate;
+            mLastSystemHrMs = System.getTimer();
+        }
+    }
+
+    private function disableHeartRateSensor() as Void {
         try {
             Sensor.enableSensorEvents(null);
         } catch (e) {
         }
-        unregisterBeatIntervalListener();
         try {
-            Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPositionEvent));
+            Sensor.setEnabledSensors([] as Array<Sensor.SensorType>);
+        } catch (e2) {
+        }
+        mHrSensorEnabled = false;
+        mOnboardHrSuppressed = false;
+        mOnboardSuppressedAtMs = null;
+    }
+
+    // Explicitly disables Connect IQ's `SENSOR_ONBOARD_HEARTRATE` (wrist optical Elevate PPG) whenever
+    // the external HRM 600 chest strap is verified connected—preventing wrist optical HR blending in
+    // the app's sensor pipeline while keeping a 3.5s hardware watchdog that restores onboard HR well
+    // inside the 8.0s drop window if any firmware build ever starves remote HR upon onboard disable.
+    public function syncOnboardOpticalHrState(nowMs as Number) as Void {
+        if (!mServicesRunning || !mHrSensorEnabled) {
+            mOnboardHrSuppressed = false;
+            mOnboardSuppressedAtMs = null;
+            return;
+        }
+        if (!(Sensor has :disableSensorType) || !(Sensor has :enableSensorType) || !(Sensor has :SENSOR_ONBOARD_HEARTRATE)) {
+            return;
+        }
+
+        var strapConnected = hrm.isConnected();
+        var reconnecting = (hrm.state() == HrmManager.STATE_RECONNECTING);
+
+        // Zero-regression hardware watchdog during the initial 10s proof window after disabling wrist OHR:
+        if (mOnboardHrSuppressed && strapConnected && mOnboardSuppressedAtMs != null) {
+            var sinceSuppressMs = Fmt.elapsedMs(nowMs, mOnboardSuppressedAtMs);
+            var hrStale = (mLastSystemHrMs == null)
+                || (Fmt.elapsedMs(nowMs, mLastSystemHrMs) >= ONBOARD_SUPPRESS_WATCHDOG_MS);
+            if (sinceSuppressMs >= ONBOARD_SUPPRESS_WATCHDOG_MS
+                && sinceSuppressMs <= ONBOARD_SUPPRESS_PROVE_WINDOW_MS
+                && hrStale) {
+                mOnboardSuppressionBlocked = true;
+                restoreOnboardOpticalHr();
+                return;
+            }
+        }
+
+        var wantSuppress = !mOnboardSuppressionBlocked
+            && !hrm.isWristOnlyConfirmed()
+            && (strapConnected || (mOnboardHrSuppressed && reconnecting));
+
+        if (wantSuppress && !mOnboardHrSuppressed) {
+            try {
+                Sensor.enableSensorType(Sensor.SENSOR_HEARTRATE);
+                Sensor.disableSensorType(Sensor.SENSOR_ONBOARD_HEARTRATE);
+                mOnboardHrSuppressed = true;
+                mOnboardSuppressedAtMs = nowMs;
+            } catch (e) {
+                mOnboardHrSuppressed = false;
+                mOnboardSuppressedAtMs = null;
+            }
+        } else if (!wantSuppress && mOnboardHrSuppressed) {
+            restoreOnboardOpticalHr();
+        }
+    }
+
+    private function restoreOnboardOpticalHr() as Void {
+        try {
+            if ((Sensor has :enableSensorType) && (Sensor has :SENSOR_ONBOARD_HEARTRATE)) {
+                Sensor.enableSensorType(Sensor.SENSOR_HEARTRATE);
+                Sensor.enableSensorType(Sensor.SENSOR_ONBOARD_HEARTRATE);
+            } else {
+                Sensor.setEnabledSensors([Sensor.SENSOR_HEARTRATE] as Array<Sensor.SensorType>);
+            }
         } catch (e) {
         }
-        hrm.stopListening();
+        mOnboardHrSuppressed = false;
+        mOnboardSuppressedAtMs = null;
+    }
+
+    private function enableSatIqGps() as Void {
+        if (mGpsEnabled) {
+            return;
+        }
+        try {
+            if ((Position has :hasConfigurationSupport)
+                && (Position has :CONFIGURATION_SAT_IQ)
+                && Position.hasConfigurationSupport(Position.CONFIGURATION_SAT_IQ)) {
+                Position.enableLocationEvents({
+                    :acquisitionType => Position.LOCATION_CONTINUOUS,
+                    :configuration => Position.CONFIGURATION_SAT_IQ
+                }, method(:onPositionEvent));
+            } else {
+                Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPositionEvent));
+            }
+            mGpsEnabled = true;
+        } catch (e) {
+            try {
+                Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPositionEvent));
+                mGpsEnabled = true;
+            } catch (e2) {
+                mGpsEnabled = false;
+            }
+        }
+    }
+
+    // Always pass `null` (NEVER a callback method reference!) with LOCATION_DISABLE so Garmin's
+    // native GNSS manager releases the hardware GPS lock completely upon save and app exit.
+    private function disableGps() as Void {
+        try {
+            Position.enableLocationEvents(Position.LOCATION_DISABLE, null);
+        } catch (e) {
+        }
+        mGpsEnabled = false;
+    }
+
+    // Strictly gates beat-to-beat R-R listener to active recording with a verified chest strap,
+    // and batches samples in 2-second periods (cutting high-rate VM callbacks by 50% while active
+    // and by 100% in Lobby, Paused, Saved, and Wrist-only sessions).
+    private function syncBeatIntervalListener() as Void {
+        var shouldListen = mServicesRunning && (mPhase == PHASE_ACTIVE) && hrm.isConnected();
+        if (shouldListen) {
+            registerBeatIntervalListener();
+        } else {
+            unregisterBeatIntervalListener();
+        }
     }
 
     private function registerBeatIntervalListener() as Void {
@@ -189,7 +461,7 @@ class WorkoutSession {
         }
         try {
             Sensor.registerSensorDataListener(method(:onHighRateSensorData), {
-                :period => 1,
+                :period => 2,
                 :heartBeatIntervals => { :enabled => true }
             });
             mHighRateListenerActive = true;
@@ -210,21 +482,17 @@ class WorkoutSession {
     }
 
     public function onHighRateSensorData(data as Sensor.SensorData) as Void {
+        if (mPhase != PHASE_ACTIVE || !hrm.isConnected()) {
+            return;
+        }
         if ((data has :heartRateData) && data.heartRateData != null) {
             var hrData = data.heartRateData as Sensor.HeartRateData;
             if ((hrData has :heartBeatIntervals) && hrData.heartBeatIntervals != null) {
                 var bbi = hrData.heartBeatIntervals;
                 if (bbi.size() > 0) {
-                    cardio.onSystemRrIntervals(bbi, hrm.isConnected(), System.getTimer());
+                    cardio.onSystemRrIntervals(bbi, true, System.getTimer());
                 }
             }
-        }
-    }
-
-    public function onSensorEvent(info as Sensor.Info) as Void {
-        if (info.heartRate != null && info.heartRate > 0) {
-            mSystemHr = info.heartRate;
-            mLastSystemHrMs = System.getTimer();
         }
     }
 
@@ -254,16 +522,24 @@ class WorkoutSession {
     }
 
     public function onSecondTimer() as Void {
+        if (mPhase == PHASE_SAVED) {
+            shutdownRuntimeHardware();
+            return;
+        }
+
         var nowMs = System.getTimer();
         var ai = Activity.getActivityInfo();
+        var gotFreshHrThisTick = false;
 
         if (ai != null) {
             if (ai.currentHeartRate != null && ai.currentHeartRate > 0) {
                 mSystemHr = ai.currentHeartRate;
                 mLastSystemHrMs = nowMs;
+                gotFreshHrThisTick = true;
             }
-            if (ai.currentLocationAccuracy != null && ai.currentLocationAccuracy > mGpsQuality) {
-                mGpsQuality = ai.currentLocationAccuracy;
+            if ((!mGpsEnabled || mGpsQuality == Position.QUALITY_NOT_AVAILABLE)
+                && ai.currentLocationAccuracy != null) {
+                mGpsQuality = ai.currentLocationAccuracy as Position.Quality;
             }
             if (mLatDeg == null && ai.currentLocation != null) {
                 var deg = ai.currentLocation.toDegrees();
@@ -274,7 +550,7 @@ class WorkoutSession {
             }
         }
 
-        if (mLastSystemHrMs == null || Fmt.elapsedMs(nowMs, mLastSystemHrMs) > 1500) {
+        if (!gotFreshHrThisTick && (mLastSystemHrMs == null || Fmt.elapsedMs(nowMs, mLastSystemHrMs) > 1500)) {
             try {
                 var si = Sensor.getInfo();
                 if (si != null && si.heartRate != null && (si.heartRate as Number) > 0) {
@@ -289,18 +565,23 @@ class WorkoutSession {
         }
 
         var isWorkoutActive = (mPhase == PHASE_ACTIVE);
+        hrm.setWorkoutPaused(mPhase == PHASE_PAUSED);
         hrm.onSecondTickWithHr(nowMs, isWorkoutActive || mPhase == PHASE_PAUSED, mSystemHr);
         if (hrm.consumeBeatListenerRefreshNeeded()) {
+            try {
+                Sensor.enableSensorEvents(method(:onSensorEvent));
+            } catch (e) {
+            }
             unregisterBeatIntervalListener();
-            registerBeatIntervalListener();
         }
+        syncOnboardOpticalHrState(nowMs);
+        syncBeatIntervalListener();
 
         if (mArmWristStartAtMs != null && Fmt.elapsedMs(nowMs, mArmWristStartAtMs) > 10000) {
             mArmWristStartAtMs = null;
         }
 
         var effHr = effectiveHeartRate();
-        var sysResp = readRawRespirationBrpm();
         var cadSpm = (ai != null && ai.currentCadence != null) ? ai.currentCadence : null;
         var curDistM = (ai != null) ? ai.elapsedDistance : null;
         var curAltM = (ai != null) ? ai.altitude : null;
@@ -308,7 +589,23 @@ class WorkoutSession {
 
         if (mPhase == PHASE_ACTIVE) {
             mActiveSeconds += 1;
-            var rawSteps = readRawDailySteps();
+
+            // Single ActivityMonitor.getInfo() read per active tick for both steps and respiration
+            var rawSteps = null as Number?;
+            var sysResp = null as Number?;
+            try {
+                var ami = ActivityMonitor.getInfo();
+                if (ami != null) {
+                    if (ami.steps != null) {
+                        rawSteps = ami.steps;
+                    }
+                    if ((ami has :respirationRate) && ami.respirationRate != null) {
+                        sysResp = ami.respirationRate;
+                    }
+                }
+            } catch (eAmi) {
+            }
+
             var deltaDistM = stepTracker.onActiveTick(rawSteps, curDistM, curAltM, mActiveSeconds);
 
             cardio.onSecondTick(
@@ -354,7 +651,7 @@ class WorkoutSession {
                 false,
                 hrm.isConnected(),
                 effHr,
-                sysResp,
+                null,
                 cadSpm,
                 null,
                 curSpdMps
@@ -362,7 +659,18 @@ class WorkoutSession {
         }
 
         refreshSolarIfNeeded();
-        WatchUi.requestUpdate();
+
+        mDisplayTickCount += 1;
+        var dispMode = currentSystemDisplayMode();
+        var curHrmState = hrm.state();
+        var hrmChanged = (curHrmState != mLastHrmState);
+        var shouldDraw = shouldRequestDisplayUpdate(dispMode, mDisplayTickCount, mLastDisplayMode, hrmChanged);
+        mLastDisplayMode = dispMode;
+        mLastHrmState = curHrmState;
+
+        if (shouldDraw) {
+            WatchUi.requestUpdate();
+        }
     }
 
     private function readRawDailySteps() as Number? {
@@ -370,17 +678,6 @@ class WorkoutSession {
             var ami = ActivityMonitor.getInfo();
             if (ami != null && ami.steps != null) {
                 return ami.steps;
-            }
-        } catch (e) {
-        }
-        return null;
-    }
-
-    private function readRawRespirationBrpm() as Number? {
-        try {
-            var ami = ActivityMonitor.getInfo();
-            if (ami != null && (ami has :respirationRate) && ami.respirationRate != null) {
-                return ami.respirationRate;
             }
         } catch (e) {
         }
@@ -566,6 +863,9 @@ class WorkoutSession {
         var initDist = (ai != null) ? ai.elapsedDistance : null;
         stepTracker.onStartOrResume(readRawDailySteps(), initDist);
         mPhase = PHASE_ACTIVE;
+        hrm.setWorkoutPaused(false);
+        syncOnboardOpticalHrState(System.getTimer());
+        syncBeatIntervalListener();
 
         try {
             var ds = System.getDeviceSettings();
@@ -625,6 +925,8 @@ class WorkoutSession {
         }
         stepTracker.onPause();
         mPhase = PHASE_PAUSED;
+        hrm.setWorkoutPaused(true);
+        syncBeatIntervalListener();
         try {
             var ds = System.getDeviceSettings();
             if (Toybox has :Attention) {
@@ -650,6 +952,9 @@ class WorkoutSession {
         var ai = Activity.getActivityInfo();
         stepTracker.onStartOrResume(readRawDailySteps(), (ai != null) ? ai.elapsedDistance : null);
         mPhase = PHASE_ACTIVE;
+        hrm.setWorkoutPaused(false);
+        syncOnboardOpticalHrState(System.getTimer());
+        syncBeatIntervalListener();
         try {
             var ds = System.getDeviceSettings();
             if (Toybox has :Attention) {
@@ -792,7 +1097,35 @@ class WorkoutSession {
         stepTracker.onPause();
         mSummaryPage = SUMMARY_TOTALS;
         mPhase = PHASE_SAVED;
+        // Shut down GPS, BLE scanning, ANT+, R-R listener, and 1-Hz timer immediately once saved!
+        shutdownRuntimeHardware();
+        // Schedule one lightweight non-repeating 2.5s check to catch Firstbeat's asynchronous post-save
+        // commit to ActivityMonitor.Info.timeToRecovery without keeping any radios or repeating timers on.
+        try {
+            mPostSaveTimer.start(method(:onPostSaveSettle), POST_SAVE_SETTLE_DELAY_MS, false);
+            mPostSaveTimerRunning = true;
+        } catch (eTimer) {
+            mPostSaveTimerRunning = false;
+        }
         WatchUi.requestUpdate();
+    }
+
+    public function onPostSaveSettle() as Void {
+        mPostSaveTimerRunning = false;
+        if (mPhase != PHASE_SAVED) {
+            return;
+        }
+        try {
+            var ami = ActivityMonitor.getInfo();
+            if (ami != null && (ami has :timeToRecovery) && ami.timeToRecovery != null) {
+                var updatedRec = ami.timeToRecovery as Number;
+                if (updatedRec != mSavedSummaryRecHrs) {
+                    mSavedSummaryRecHrs = updatedRec;
+                    WatchUi.requestUpdate();
+                }
+            }
+        } catch (e) {
+        }
     }
 
     public function discardSession() as Void {
@@ -812,6 +1145,7 @@ class WorkoutSession {
     }
 
     public function returnToLobby() as Void {
+        var wasSavedShutdown = !mServicesRunning;
         zones.reset();
         hrSeries.reset();
         elevSeries.reset();
@@ -819,8 +1153,18 @@ class WorkoutSession {
         mActiveSeconds = 0;
         mArmWristStartAtMs = null;
         mLapBannerAtMs = null;
+        mGpsQuality = Position.QUALITY_NOT_AVAILABLE;
+        mOnboardSuppressionBlocked = false;
         mPhase = PHASE_LOBBY;
         mPage = PAGE_HR_TREND;
+        stopPostSaveTimer();
+        hrm.resetForLobby();
+        if (wasSavedShutdown) {
+            startAppServices();
+        } else {
+            syncOnboardOpticalHrState(System.getTimer());
+            syncBeatIntervalListener();
+        }
         WatchUi.requestUpdate();
     }
 
@@ -889,6 +1233,15 @@ class WorkoutSession {
         var ai = activityInfo();
         var fitMax = (ai != null) ? ai.maxHeartRate : null;
         return resolveSessionHrStats(null, fitMax, mAvgHrSum, mAvgHrCount, mMaxHr)[1];
+    }
+
+    // Strictly returns null ("--") whenever Garmin's Activity.Info.elapsedDistance is null (never fake 0!).
+    public function liveDistanceMeters() as Float? {
+        var ai = activityInfo();
+        if (ai != null && ai.elapsedDistance != null && (ai.elapsedDistance as Float) >= 0.0f) {
+            return ai.elapsedDistance as Float;
+        }
+        return null;
     }
 
     // Strictly returns null ("--") whenever Garmin's Activity.Info.calories is null (never fake 0!).
